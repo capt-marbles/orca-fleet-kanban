@@ -403,6 +403,14 @@ export default defineCheck({
       'fleet.getBoardState': () => LONG_NEEDS_YOU_BOARD
     }
   },
+  remoteEnvironment: {
+    requests: {
+      'fleet.getBoardState': () => ({
+        ...NEEDS_YOU_BOARD,
+        environment: 'studio-host'
+      })
+    }
+  },
   errorState: {
     requests: {
       'fleet.getBoardState': () => {

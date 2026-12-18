@@ -2,6 +2,7 @@
 import { mkdir, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
+import type { PluginRequestInput, PluginRequestOutput, PluginRequests } from 'orca'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import { DEFAULT_BOARD_DOC } from './board-sync.ts'
 import {
@@ -23,6 +24,9 @@ import {
   createProcessOrcaCli,
   extractHandoffMessageId,
   isBotChatOnlyWriteError,
+  isStandaloneActionNotPermittedError,
+  withEnvironmentArgs,
+  type CliEnvelope,
   type OrcaCliRunner
 } from './orca-cli.ts'
 import type {
@@ -46,6 +50,7 @@ import type {
 const STORAGE_SUBTASKS = 'subtasks.v1'
 const STORAGE_PENDING_ACTIONS = 'pendingActions.v1'
 const STORAGE_PENDING_CREATIONS = 'pendingCreations.v1'
+const SETTING_ORCA_ENVIRONMENT = 'orcaEnvironment'
 const STATUS_BAR_ID = 'fleet-kanban-status'
 const OPEN_BOARD_COMMAND = 'orca-fleet-kanban.openBoard'
 const DEFAULT_PLUGIN_KEY = 'local.fleet-kanban'
@@ -91,8 +96,39 @@ function asSubtasksMap(raw: JsonValue | null): Record<string, Subtask[]> {
   return out
 }
 
+/**
+ * Recursively coerces any value into strict JSON (stripping `undefined`, functions, and symbols
+ * from object keys and normalizing non-finite numbers to `null`) so Orca's RPC bridge never rejects
+ * a handler result with "answered with a non-JSON value".
+ */
+export function toStrictJsonValue(value: unknown): JsonValue {
+  if (value === null || value === undefined) return null
+  if (typeof value === 'boolean' || typeof value === 'string') return value
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : null
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => toStrictJsonValue(item))
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, JsonValue> = {}
+    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+      if (val === undefined || typeof val === 'function' || typeof val === 'symbol') {
+        continue
+      }
+      out[key] = toStrictJsonValue(val)
+    }
+    return out
+  }
+  return null
+}
+
 function toPlainJson<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T
+  return toStrictJsonValue(value) as unknown as T
+}
+
+function normalizeEnvironmentSetting(raw: unknown): string {
+  return typeof raw === 'string' ? raw.trim() : ''
 }
 
 function asPendingActionsMap(raw: JsonValue | null): Record<string, PendingAction> {
@@ -147,6 +183,25 @@ function isPathInsideWorkspace(workspacePath: string, filePath: string): boolean
   return target === ws || target.startsWith(`${ws}/`) || target.startsWith(`${ws}\\`)
 }
 
+function findDeepestLocalWorkspace(
+  workspaces: ReadonlyArray<{ id: string; path: string; hostId: string | null }>,
+  filePath: string
+): { id: string; relPath: string } | null {
+  let best: { id: string; relPath: string; rootLen: number } | null = null
+  const resolvedTarget = resolve(filePath)
+  for (const ws of workspaces) {
+    if (ws.hostId !== null && ws.hostId !== 'local') continue
+    if (!isPathInsideWorkspace(ws.path, resolvedTarget)) continue
+    const resolvedRoot = resolve(ws.path)
+    const relPath = relative(resolvedRoot, resolvedTarget).replace(/\\/g, '/')
+    if (!relPath || relPath.startsWith('..')) continue
+    if (!best || resolvedRoot.length > best.rootLen) {
+      best = { id: ws.id, relPath, rootLen: resolvedRoot.length }
+    }
+  }
+  return best ? { id: best.id, relPath: best.relPath } : null
+}
+
 function makeHostError(code: string, message: string): Error & { code: string } {
   const err = new Error(message) as Error & { code: string }
   err.code = code
@@ -178,10 +233,37 @@ export function createFleetWorker(
   let disposed = false
   let initTimer: ReturnType<typeof setTimeout> | null = null
   let pollTimer: ReturnType<typeof setInterval> | null = null
+  let activeEnvironment = ''
+  let environmentPromise: Promise<string> | null = null
+
+  async function readConfiguredEnvironment(): Promise<string> {
+    try {
+      const value = await orca.settings.get(SETTING_ORCA_ENVIRONMENT)
+      activeEnvironment = normalizeEnvironmentSetting(value)
+    } catch {
+      activeEnvironment = ''
+    }
+    return activeEnvironment
+  }
+
+  async function getActiveEnvironment(): Promise<string> {
+    if (!environmentPromise) {
+      environmentPromise = readConfiguredEnvironment()
+    }
+    return environmentPromise
+  }
+
+  async function runBotCliJson(
+    args: readonly string[],
+    options?: { timeoutMs?: number }
+  ): Promise<CliEnvelope> {
+    const envName = await getActiveEnvironment()
+    return cli.runJson(withEnvironmentArgs(args, envName), options)
+  }
 
   async function updateStatusBar(board: BoardState): Promise<void> {
     if (disposed || !orca.host.has('statusBar.update')) return
-    const display = formatStatusBarDisplay(board.summary)
+    const display = formatStatusBarDisplay(board.summary, board.environment)
     const sig = `${display.text}|${display.tone}|${display.tooltip}`
     if (sig === lastStatusSignature) return
     lastStatusSignature = sig
@@ -233,8 +315,9 @@ export function createFleetWorker(
   }
 
   async function aggregateBoardState(): Promise<BoardState> {
+    const envName = await getActiveEnvironment()
     const warnings: string[] = []
-    const botsEnv = await cli.runJson(['bot', 'list', '--json'])
+    const botsEnv = await runBotCliJson(['bot', 'list', '--json'])
     if (!botsEnv.ok) {
       warnings.push(`Failed to list bots: ${botsEnv.error?.message ?? 'unknown error'}`)
     }
@@ -246,8 +329,8 @@ export function createFleetWorker(
     await Promise.all(
       bots.map(async (bot) => {
         const [itemsEnv, workEnv] = await Promise.all([
-          cli.runJson(['bot', 'item', 'list', '--bot', bot.name, '--all', '--limit', '50', '--json']),
-          cli.runJson(['bot', 'work', 'list', '--bot', bot.name, '--json'])
+          runBotCliJson(['bot', 'item', 'list', '--bot', bot.name, '--all', '--limit', '50', '--json']),
+          runBotCliJson(['bot', 'work', 'list', '--bot', bot.name, '--json'])
         ])
 
         if (itemsEnv.ok) {
@@ -278,7 +361,7 @@ export function createFleetWorker(
     const showDetailsByNumber: Record<number, RawItemShowResult> = {}
     await Promise.all(
       Array.from(needsYouNumbers).map(async (num) => {
-        const showEnv = await cli.runJson(['bot', 'item', 'show', String(num), '--json'])
+        const showEnv = await runBotCliJson(['bot', 'item', 'show', String(num), '--json'])
         if (showEnv.ok && showEnv.result && typeof showEnv.result === 'object') {
           showDetailsByNumber[num] = showEnv.result as RawItemShowResult
         }
@@ -300,6 +383,7 @@ export function createFleetWorker(
       pendingActions,
       pendingCreations,
       warnings,
+      environment: envName || null,
       now: now()
     })
 
@@ -348,12 +432,13 @@ export function createFleetWorker(
     subject: string
     body: string
   }): Promise<{ ok: boolean; messageId: string | null; error?: string }> {
+    // Never pass or spoof `--from` from a standalone worker (no ORCA_TERMINAL_HANDLE).
     const args = ['orchestration', 'send', '--to', `bot:${params.botName}`, '--type', 'handoff']
     if (typeof params.itemNumber === 'number') {
       args.push('--item', String(params.itemNumber))
     }
     args.push('--subject', params.subject, '--body', params.body, '--json')
-    const env = await cli.runJson(args)
+    const env = await runBotCliJson(args)
     if (!env.ok) {
       return {
         ok: false,
@@ -428,7 +513,7 @@ export function createFleetWorker(
       directArgs.push('--json')
     }
 
-    const directEnv = await cli.runJson(directArgs)
+    const directEnv = await runBotCliJson(directArgs)
     if (directEnv.ok) {
       if (input.toStatus === 'in-progress' && input.wake) {
         const wakePayload = buildRunPlannedHandoff({
@@ -436,12 +521,15 @@ export function createFleetWorker(
           title: `Item #${input.number}`,
           expectedVersion: input.expectedVersion
         })
-        await sendHandoffToBot({
+        const wakeSent = await sendHandoffToBot({
           botName: input.botName,
           itemNumber: input.number,
           subject: wakePayload.subject,
           body: wakePayload.body
         })
+        if (!wakeSent.ok) {
+          orca.log(`wake handoff skipped after direct move: ${wakeSent.error ?? 'unavailable'}`)
+        }
       }
       const board = await refreshBoard(true)
       broadcastBoard(board)
@@ -484,7 +572,8 @@ export function createFleetWorker(
     }
 
     // Documented standalone fallback: Orca restricts direct `bot item` writes to a bot's own chat,
-    // so dispatch an authoritative owner handoff to the owning bot targeting `--item <number>`.
+    // so try an owner handoff to the owning bot; if standalone orchestration is not permitted,
+    // surface a clean inline Open Chat fallback instead of a raw terminal-handle error.
     const handoff = buildMoveItemHandoff({
       number: input.number,
       expectedVersion: input.expectedVersion,
@@ -501,6 +590,20 @@ export function createFleetWorker(
       body: handoff.body
     })
     if (!sent.ok) {
+      if (isStandaloneActionNotPermittedError(sent.error)) {
+        const current = lastBoardState?.items.find(
+          (item) => item.uid === input.uid || item.number === input.number
+        )
+        return {
+          ok: false,
+          mode: 'chat_required',
+          requiresChat: true,
+          botName: input.botName,
+          chatId: current?.chatId ?? null,
+          message: `Moving item #${input.number} to ${input.toStatus} isn't permitted from a standalone worker. Use Open Chat to update ${input.botName}.`,
+          board: lastBoardState
+        }
+      }
       throw makeHostError('action_failed', sent.error ?? 'Failed to wake owning bot')
     }
 
@@ -533,8 +636,8 @@ export function createFleetWorker(
       throw makeHostError('invalid_params', 'number and botName are required')
     }
 
-    // Try direct set first if permitted, then ALWAYS wake the owning bot with handoff!
-    const directEnv = await cli.runJson([
+    // Try direct set first if permitted, then attempt wake handoff when supported.
+    const directEnv = await runBotCliJson([
       'bot',
       'item',
       'set',
@@ -566,6 +669,32 @@ export function createFleetWorker(
       body: handoff.body
     })
     if (!sent.ok) {
+      if (directWorked && isStandaloneActionNotPermittedError(sent.error)) {
+        orca.log(`run handoff skipped after direct set: ${sent.error ?? 'unavailable'}`)
+        const board = await refreshBoard(true)
+        broadcastBoard(board)
+        return {
+          ok: true,
+          mode: 'direct',
+          messageId: null,
+          message: `Moved item #${input.number} to in-progress.`,
+          board
+        }
+      }
+      if (!directWorked && isStandaloneActionNotPermittedError(sent.error)) {
+        const current = lastBoardState?.items.find(
+          (item) => item.uid === input.uid || item.number === input.number
+        )
+        return {
+          ok: false,
+          mode: 'chat_required',
+          requiresChat: true,
+          botName: input.botName,
+          chatId: current?.chatId ?? null,
+          message: `Starting item #${input.number} directly isn't permitted from a standalone worker. Use Open Chat to wake ${input.botName}.`,
+          board: lastBoardState
+        }
+      }
       throw makeHostError('action_failed', sent.error ?? `Failed to wake ${input.botName}`)
     }
 
@@ -598,7 +727,7 @@ export function createFleetWorker(
       throw makeHostError('invalid_params', 'number, botName, and non-empty answer are required')
     }
 
-    const directEnv = await cli.runJson([
+    const directEnv = await runBotCliJson([
       'bot',
       'item',
       'set',
@@ -633,6 +762,32 @@ export function createFleetWorker(
       body: handoff.body
     })
     if (!sent.ok) {
+      if (directWorked && isStandaloneActionNotPermittedError(sent.error)) {
+        orca.log(`answer handoff skipped after direct set: ${sent.error ?? 'unavailable'}`)
+        const board = await refreshBoard(true)
+        broadcastBoard(board)
+        return {
+          ok: true,
+          mode: 'direct',
+          messageId: null,
+          message: `Recorded your answer on item #${input.number}.`,
+          board
+        }
+      }
+      if (!directWorked && isStandaloneActionNotPermittedError(sent.error)) {
+        const current = lastBoardState?.items.find(
+          (item) => item.uid === input.uid || item.number === input.number
+        )
+        return {
+          ok: false,
+          mode: 'chat_required',
+          requiresChat: true,
+          botName: input.botName,
+          chatId: current?.chatId ?? null,
+          message: `Replying to item #${input.number} directly isn't permitted from a standalone worker. Use Open Chat to answer ${input.botName}.`,
+          board: lastBoardState
+        }
+      }
       throw makeHostError('action_failed', sent.error ?? `Failed to deliver answer to ${input.botName}`)
     }
 
@@ -687,7 +842,7 @@ export function createFleetWorker(
     }
     directArgs.push('--json')
 
-    const directEnv = await cli.runJson(directArgs)
+    const directEnv = await runBotCliJson(directArgs)
     if (directEnv.ok) {
       const board = await refreshBoard(true)
       broadcastBoard(board)
@@ -718,6 +873,17 @@ export function createFleetWorker(
       body: handoff.body
     })
     if (!sent.ok) {
+      if (isStandaloneActionNotPermittedError(sent.error)) {
+        return {
+          ok: false,
+          mode: 'chat_required',
+          requiresChat: true,
+          botName,
+          chatId: null,
+          message: `Creating items directly isn't permitted from a standalone worker. Use Open Chat to queue "${title}" with ${botName}.`,
+          board: lastBoardState
+        }
+      }
       throw makeHostError('action_failed', sent.error ?? `Failed to send task to ${botName}`)
     }
 
@@ -839,6 +1005,24 @@ export function createFleetWorker(
     return DEFAULT_PLUGIN_KEY
   }
 
+  async function openInMatchingLocalWorkspace(): Promise<boolean> {
+    if (!orca.host.has('workspace.list') || !orca.host.has('editor.open')) {
+      return false
+    }
+    const wsResult = await orca.host.call('workspace.list')
+    const match = findDeepestLocalWorkspace(wsResult.workspaces, boardFilePath)
+    if (!match) return false
+
+    if (orca.host.has('workspace.open')) {
+      await orca.host.call('workspace.open', { workspaceId: match.id })
+    }
+    await orca.host.call('editor.open', {
+      workspaceId: match.id,
+      path: match.relPath
+    })
+    return true
+  }
+
   async function openBoard(): Promise<OpenBoardResult> {
     try {
       await ensureBoardFile(boardFilePath)
@@ -851,34 +1035,26 @@ export function createFleetWorker(
       }
     }
 
-    // Prefer native host API `editor.open` when a workspace contains ~/.orca/fleet-kanban.orcaboard.
-    if (orca.host.has('workspace.list') && orca.host.has('editor.open')) {
-      try {
-        const wsResult = await orca.host.call('workspace.list')
-        const matchingWs = wsResult.workspaces.find(
-          (ws) =>
-            (ws.hostId === null || ws.hostId === 'local') &&
-            isPathInsideWorkspace(ws.path, boardFilePath)
-        )
-        if (matchingWs) {
-          const relPath = relative(resolve(matchingWs.path), resolve(boardFilePath)).replace(/\\/g, '/')
-          if (relPath && !relPath.startsWith('..')) {
-            await orca.host.call('editor.open', {
-              workspaceId: matchingWs.id,
-              path: relPath
-            })
-            return { opened: true, path: boardFilePath, method: 'editor.open' }
-          }
-        }
-      } catch (err) {
-        orca.log(`editor.open fallback: ${err instanceof Error ? err.message : String(err)}`)
+    // Prefer native host APIs: switch main pane to deepest matching local workspace (`workspace.open`)
+    // BEFORE opening the `.orcaboard` tab (`editor.open`) so Bot Chat views switch to the full board.
+    try {
+      if (await openInMatchingLocalWorkspace()) {
+        return { opened: true, path: boardFilePath, method: 'editor.open' }
       }
+    } catch (err) {
+      orca.log(`editor.open fallback: ${err instanceof Error ? err.message : String(err)}`)
     }
 
-    // Fallback: `orca plugin open <plugin-key> --editor <path>` opens ~/.orca as a folder workspace if needed.
+    // Fallback: strictly LOCAL `orca plugin open <plugin-key> --editor <path>` (never pass --environment)
+    // to register ~/.orca as a folder workspace if needed, then re-query `workspace.list` and focus it.
     const pluginKey = await resolvePluginKey()
     const openEnv = await cli.runJson(['plugin', 'open', pluginKey, '--editor', boardFilePath, '--json'])
     if (openEnv.ok) {
+      try {
+        await openInMatchingLocalWorkspace()
+      } catch (err) {
+        orca.log(`post-plugin-open workspace focus skipped: ${err instanceof Error ? err.message : String(err)}`)
+      }
       return { opened: true, path: boardFilePath, method: 'plugin.open' }
     }
 
@@ -901,7 +1077,7 @@ export function createFleetWorker(
 
     let chatId = (input.chatId ?? '').trim()
     if (!chatId) {
-      const chatsEnv = await cli.runJson(['bot', 'chats', '--bot', botName, '--json'])
+      const chatsEnv = await runBotCliJson(['bot', 'chats', '--bot', botName, '--json'])
       if (chatsEnv.ok && chatsEnv.result && typeof chatsEnv.result === 'object') {
         const chats = (chatsEnv.result as { chats?: unknown }).chats
         if (Array.isArray(chats) && chats.length > 0) {
@@ -920,7 +1096,7 @@ export function createFleetWorker(
       return { opened: false, error: `Could not locate a chat for ${botName}` }
     }
 
-    const openEnv = await cli.runJson([
+    const openEnv = await runBotCliJson([
       'bot',
       'chats',
       'open',
@@ -939,21 +1115,44 @@ export function createFleetWorker(
     return { opened: true }
   }
 
-  // Register panel/editor RPC handlers
+  function handlePanelRequest<K extends keyof PluginRequests>(
+    name: K,
+    handler: (
+      input: PluginRequestInput<K>
+    ) => PluginRequestOutput<K> | Promise<PluginRequestOutput<K>>
+  ) {
+    return orca.panels.handle(name, async (input) => {
+      const output = await handler(input)
+      return toStrictJsonValue(output) as unknown as PluginRequestOutput<K>
+    })
+  }
+
+  // Register panel/editor RPC handlers (every handler output sanitized to strict JSON)
   const disposables = [
-    orca.panels.handle('fleet.getBoardState', async (input) =>
+    orca.settings.onDidChange((change) => {
+      if (change.key !== SETTING_ORCA_ENVIRONMENT) return
+      environmentPromise = readConfiguredEnvironment()
+      lastBoardState = null
+      lastStatusSignature = ''
+      if (!disposed) {
+        void environmentPromise
+          .then(() => handleBackgroundRefresh())
+          .catch(() => {})
+      }
+    }),
+    handlePanelRequest('fleet.getBoardState', async (input) =>
       refreshBoard(input?.forceRefresh !== false)
     ),
-    orca.panels.handle('fleet.refresh', async () => handleBackgroundRefresh()),
-    orca.panels.handle('fleet.moveItem', async (input) => handleMoveItem(input)),
-    orca.panels.handle('fleet.runPlannedItem', async (input) => handleRunPlannedItem(input)),
-    orca.panels.handle('fleet.answerNeedsYou', async (input) => handleAnswerNeedsYou(input)),
-    orca.panels.handle('fleet.createPlannedItem', async (input) => handleCreatePlannedItem(input)),
-    orca.panels.handle('fleet.addSubtask', async (input) => handleAddSubtask(input)),
-    orca.panels.handle('fleet.toggleSubtask', async (input) => handleToggleSubtask(input)),
-    orca.panels.handle('fleet.deleteSubtask', async (input) => handleDeleteSubtask(input)),
-    orca.panels.handle('fleet.openBoard', async () => openBoard()),
-    orca.panels.handle('fleet.openBotChat', async (input) => handleOpenBotChat(input)),
+    handlePanelRequest('fleet.refresh', async () => handleBackgroundRefresh()),
+    handlePanelRequest('fleet.moveItem', async (input) => handleMoveItem(input)),
+    handlePanelRequest('fleet.runPlannedItem', async (input) => handleRunPlannedItem(input)),
+    handlePanelRequest('fleet.answerNeedsYou', async (input) => handleAnswerNeedsYou(input)),
+    handlePanelRequest('fleet.createPlannedItem', async (input) => handleCreatePlannedItem(input)),
+    handlePanelRequest('fleet.addSubtask', async (input) => handleAddSubtask(input)),
+    handlePanelRequest('fleet.toggleSubtask', async (input) => handleToggleSubtask(input)),
+    handlePanelRequest('fleet.deleteSubtask', async (input) => handleDeleteSubtask(input)),
+    handlePanelRequest('fleet.openBoard', async () => openBoard()),
+    handlePanelRequest('fleet.openBotChat', async (input) => handleOpenBotChat(input)),
     orca.commands.register(OPEN_BOARD_COMMAND, async () => {
       const res = await openBoard()
       return res.opened

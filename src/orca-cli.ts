@@ -22,8 +22,23 @@ export interface OrcaCliRunner {
 export const STRIPPED_ORCA_ENV_KEYS = [
   'ORCA_SESSION_ID',
   'ORCA_BOT_ID',
-  'ORCA_CHAT_ID'
+  'ORCA_CHAT_ID',
+  'ORCA_TERMINAL_HANDLE'
 ] as const
+
+export function withEnvironmentArgs(
+  args: readonly string[],
+  environment?: string | null
+): string[] {
+  const env = (environment ?? '').trim()
+  if (!env) return [...args]
+  if (args.includes('--environment')) return [...args]
+  const jsonIdx = args.lastIndexOf('--json')
+  if (jsonIdx >= 0) {
+    return [...args.slice(0, jsonIdx), '--environment', env, ...args.slice(jsonIdx)]
+  }
+  return [...args, '--environment', env]
+}
 
 export function cleanCliEnv(
   sourceEnv: Record<string, string | undefined>
@@ -130,6 +145,27 @@ export function isBotChatOnlyWriteError(envelope: CliEnvelope): boolean {
     msg.includes('only a bot writes items') ||
     msg.includes("from one of its own chats") ||
     msg.includes("from the bot's chat")
+  )
+}
+
+export function isStandaloneActionNotPermittedError(message: string | undefined): boolean {
+  const msg = (message ?? '').toLowerCase()
+  if (!msg) return false
+  return (
+    msg.includes('orca_terminal_handle') ||
+    msg.includes('terminal handle') ||
+    msg.includes('terminal_handle') ||
+    msg.includes('--from') ||
+    msg.includes('caller handle') ||
+    msg.includes('sender handle') ||
+    msg.includes('sender identity') ||
+    msg.includes('cannot determine sender') ||
+    msg.includes('no active session') ||
+    msg.includes('only a bot writes items') ||
+    msg.includes("from one of its own chats") ||
+    msg.includes("from the bot's chat") ||
+    msg.includes('delivers no mail') ||
+    msg.includes('not permitted')
   )
 }
 

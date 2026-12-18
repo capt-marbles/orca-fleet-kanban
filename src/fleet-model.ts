@@ -417,6 +417,7 @@ export interface BuildBoardStateInput {
   pendingActions: Record<string, PendingAction>
   pendingCreations: PendingCreatedItem[]
   warnings: string[]
+  environment?: string | null
   now: number
 }
 
@@ -571,9 +572,12 @@ export function buildBoardState(input: BuildBoardStateInput): {
     botCount: botSummaries.length
   }
 
+  const env = (input.environment ?? '').trim() || null
+
   return {
     board: {
       generatedAt: input.now,
+      environment: env,
       bots: botSummaries,
       items,
       pendingCreations: reconciledPendingCreations,
@@ -591,7 +595,10 @@ export interface StatusBarDisplay {
   tooltip: string
 }
 
-export function formatStatusBarDisplay(summary: FleetSummary): StatusBarDisplay {
+export function formatStatusBarDisplay(
+  summary: FleetSummary,
+  environment?: string | null
+): StatusBarDisplay {
   const parts: string[] = []
   if (summary.needsYou > 0) parts.push(`${summary.needsYou} Needs you`)
   if (summary.inProgress > 0) parts.push(`${summary.inProgress} active`)
@@ -602,8 +609,13 @@ export function formatStatusBarDisplay(summary: FleetSummary): StatusBarDisplay 
   const tone: StatusBarDisplay['tone'] =
     summary.needsYou > 0 ? 'warning' : summary.inProgress > 0 ? 'accent' : 'neutral'
 
+  const env = (environment ?? '').trim()
+  const header = env
+    ? `Orca Fleet Kanban · Env: ${env} (${summary.botCount} bots)`
+    : `Orca Fleet Kanban (${summary.botCount} bots)`
+
   const tooltip = [
-    `Orca Fleet Kanban (${summary.botCount} bots)`,
+    header,
     `${summary.needsYou} Needs you`,
     `${summary.inProgress} In progress (${summary.activeWorkers} live workers)`,
     `${summary.waiting} Waiting`,

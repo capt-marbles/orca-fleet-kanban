@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "fleet-kanban",
   "name": "Orca Fleet Kanban",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Live agent-execution Kanban board and sidebar triage across all Orca bots — Needs you quick replies, active workers, subtask checklists, and one-click Run/Wake.",
   "license": "MIT",
   "author": {
@@ -89,11 +89,24 @@
         "tooltip": "Open Orca Fleet Kanban Board",
         "command": "orca-fleet-kanban.openBoard"
       }
+    ],
+    "settings": [
+      {
+        "key": "orcaEnvironment",
+        "type": "string",
+        "default": "",
+        "title": "Orca Environment",
+        "description": "Optional saved Orca environment selector (from `orca environment list`) to monitor a paired remote host instead of the local Orca host.",
+        "placeholder": "Leave blank for local host"
+      }
     ]
   },
   "capabilities": [
     {
       "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
     },
     {
       "kind": "workspace:read"

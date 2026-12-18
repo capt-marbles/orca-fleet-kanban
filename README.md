@@ -33,21 +33,37 @@ Orca prints the plugin's exact permission summary and consent fingerprint before
 - **Command palette**: Run **Open Fleet Kanban Board** (`orca-fleet-kanban.openBoard`).
 - **New board file**: Create a new `.orcaboard` file from Orca's `+` tab menu (`Fleet Kanban Board`) to save per-workspace board filters (`view`, `selectedBot`, `showDone`, `search`).
 
+## Paired / Remote Host Setup
+
+To monitor bots running on a paired remote Orca host from another laptop:
+
+1. Pair with the remote host (`orca environment add`) and confirm its saved name with `orca environment list`.
+2. Install the plugin locally:
+
+   ```sh
+   orca plugin install capt-marbles/orca-fleet-kanban
+   ```
+
+3. Open **Settings → Plugins → Orca Fleet Kanban** and set **Orca Environment** (`orcaEnvironment`) to your saved environment name (leave blank to monitor your local Orca host).
+
+When `orcaEnvironment` is set, every bot/item query and chat lookup targets that paired host (`--environment <name>`) and an `Env: <name>` badge appears in both the full board header and right-sidebar panel, while opening `.orcaboard` stays strictly local in your desktop window.
+
 ## Permissions & Trust
 
-Orca Fleet Kanban runs with the **`trusted-worker`** execution profile so its Node worker can aggregate live bot state across your local Orca runtime and keep the status bar and open boards synced.
+Orca Fleet Kanban runs with the **`trusted-worker`** execution profile so its Node worker can aggregate live bot state across your local or paired Orca runtime and keep the status bar and open boards synced.
 
 | Capability / Mechanism | Why it is needed | Scope & Behavior |
 | --- | --- | --- |
-| `execution: "trusted-worker"` | Runs `src/worker.ts` in Orca's out-of-process Node plugin worker to query `orca` CLI state, maintain an in-memory snapshot cache, and push `fleet.boardUpdated` events to open panels/editors. | Executes `orca` strictly via `child_process.execFile` (never shell interpolation) with `ORCA_SESSION_ID`, `ORCA_BOT_ID`, and `ORCA_CHAT_ID` stripped from child env. |
+| `execution: "trusted-worker"` | Runs `src/worker.ts` in Orca's out-of-process Node plugin worker to query `orca` CLI state, maintain an in-memory snapshot cache, and push `fleet.boardUpdated` events to open panels/editors. | Executes `orca` strictly via `child_process.execFile` (never shell interpolation) with `ORCA_SESSION_ID`, `ORCA_BOT_ID`, `ORCA_CHAT_ID`, and `ORCA_TERMINAL_HANDLE` stripped from child env. |
 | `storage:own` | Persists per-card subtask checklists (`subtasks.v1`) and optimistic pending write state so UI actions reconcile cleanly across reloads. | Scoped exclusively to this plugin's own Orca storage bucket. |
-| `workspace:read` | Lists open Orca workspaces (`workspace.list`) to check whether `~/.orca` is already open before opening `fleet-kanban.orcaboard`. | Read-only workspace metadata lookup. |
-| `workspace:write` | Opens `~/.orca/fleet-kanban.orcaboard` directly inside Orca's main editor pane (`editor.open`) when triggered from the sidebar, command palette, or status bar. | Only opens the plugin's `.orcaboard` file on explicit user action. |
+| `settings:own` | Reads the optional `orcaEnvironment` plugin setting (and listens for live changes) to monitor a paired remote Orca host instead of the local host. | Scoped exclusively to this plugin's own Orca settings. |
+| `workspace:read` | Lists open Orca workspaces (`workspace.list`) to locate the deepest local workspace containing `~/.orca/fleet-kanban.orcaboard`. | Read-only workspace metadata lookup. |
+| `workspace:write` | Switches Orca's main pane to the workspace (`workspace.open`) and opens `~/.orca/fleet-kanban.orcaboard` (`editor.open`) when triggered from the sidebar, command palette, or status bar. | Only switches to and opens the plugin's `.orcaboard` file on explicit user action. |
 
 ### Read / Write CLI Behavior
 
-- **Reads**: Queries `orca bot list --json`, `orca bot item list --bot <name> --all --json`, `orca bot work list --bot <name> --json`, and `orca bot item show --bot <name> <n> --json` (for `Needs you` decision details) in parallel, keeping an instant warmed cache (`forceRefresh: false`) paired with background refreshes.
-- **Writes**: Orca restricts direct `orca bot item add|set|done|cancel` mutations to a bot's own chat session. From a standalone plugin worker, write actions (`Run`, `Needs you` quick reply, status drag, `+ New Task`) attempt the direct CLI first and automatically fall back to Orca's documented `orca orchestration send --to bot:<name> [--item <n>] --type handoff` flow, recording optimistic pending state in `storage:own` that clears automatically once the bot applies the update.
+- **Reads**: Queries `orca bot list --json`, `orca bot item list --bot <name> --all --json`, `orca bot work list --bot <name> --json`, and `orca bot item show <n> --json` (for `Needs you` decision details) in parallel — passing `--environment <name>` whenever `orcaEnvironment` is configured — and keeps an instant warmed cache (`forceRefresh: false`) paired with background refreshes that preserve scroll positions.
+- **Writes**: Orca restricts direct `orca bot item add|set|done|cancel` mutations to a bot's own chat session. From a standalone plugin worker, write actions (`Run`, `Needs you` quick reply, status drag, `+ New Task`) attempt the direct CLI first, fall back cleanly when supported, and surface an inline notice with a one-click **Open Chat** action whenever the Orca runtime does not permit standalone worker mutations.
 
 ## Development & Testing
 

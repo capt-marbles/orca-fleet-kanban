@@ -186,6 +186,20 @@ select {
   font-size: 11px;
 }
 
+.env-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--waiting-border);
+  background: var(--waiting-bg);
+  color: var(--waiting-accent);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+
 .stat-strip {
   display: flex;
   align-items: center;
@@ -433,6 +447,13 @@ select {
   background: var(--surface-elevated);
   overflow-wrap: anywhere;
   word-break: break-word;
+}
+
+.notice-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
 }
 
 .notice-bar.is-error {

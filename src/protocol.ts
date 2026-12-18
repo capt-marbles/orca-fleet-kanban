@@ -149,6 +149,7 @@ export interface FleetSummary {
 
 export interface BoardState {
   generatedAt: number
+  environment?: string | null
   bots: BotSummary[]
   items: KanbanItem[]
   pendingCreations: PendingCreatedItem[]
@@ -176,12 +177,15 @@ export interface MoveItemInput {
 
 export interface MoveItemResult {
   ok: boolean
-  mode: 'direct' | 'handoff' | 'blocked'
+  mode: 'direct' | 'handoff' | 'blocked' | 'chat_required'
   requiresForce?: boolean
+  requiresChat?: boolean
+  botName?: string
+  chatId?: string | null
   openWork?: OpenLinkedWork[]
   message: string
   messageId?: string | null
-  board?: BoardState
+  board?: BoardState | null
 }
 
 export interface RunPlannedItemInput {
@@ -213,10 +217,13 @@ export interface CreatePlannedItemInput {
 
 export interface ActionResult {
   ok: boolean
-  mode: 'direct' | 'handoff'
+  mode: 'direct' | 'handoff' | 'chat_required'
+  requiresChat?: boolean
+  botName?: string
+  chatId?: string | null
   message: string
   messageId?: string | null
-  board?: BoardState
+  board?: BoardState | null
 }
 
 export interface CreateItemResult extends ActionResult {

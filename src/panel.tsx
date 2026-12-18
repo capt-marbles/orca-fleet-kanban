@@ -42,7 +42,11 @@ export function isShortOptionLabel(label: string, recommended: boolean): boolean
 const boardAtom = atom<BoardState | null>(null)
 const loadingAtom = atom<boolean>(true)
 const errorAtom = atom<string | null>(null)
-const noticeAtom = atom<{ tone: 'success' | 'danger'; text: string } | null>(null)
+const noticeAtom = atom<{
+  tone: 'success' | 'warning' | 'danger'
+  text: string
+  openChat?: { botName: string; chatId: string | null }
+} | null>(null)
 const busyUidAtom = atom<string | null>(null)
 
 const selectedBotAtom = atom('selectedBot', 'all', { persist: 'plugin' })
@@ -105,6 +109,16 @@ async function answerNeedsYou(item: KanbanItem, answer: string, prompt?: string)
       questionPrompt: prompt
     })
     if (res.board) set(boardAtom, res.board)
+    if (!res.ok) {
+      set(noticeAtom, {
+        tone: res.requiresChat ? 'warning' : 'danger',
+        text: res.message,
+        openChat: res.requiresChat
+          ? { botName: res.botName ?? item.botName, chatId: res.chatId ?? item.chatId }
+          : undefined
+      })
+      return
+    }
     update(replyDraftsAtom, (prev) => {
       const next = { ...prev }
       delete next[item.uid]
@@ -134,6 +148,16 @@ async function runPlannedItem(item: KanbanItem): Promise<void> {
       doneMeans: item.doneMeans
     })
     if (res.board) set(boardAtom, res.board)
+    if (!res.ok) {
+      set(noticeAtom, {
+        tone: res.requiresChat ? 'warning' : 'danger',
+        text: res.message,
+        openChat: res.requiresChat
+          ? { botName: res.botName ?? item.botName, chatId: res.chatId ?? item.chatId }
+          : undefined
+      })
+      return
+    }
     set(noticeAtom, { tone: 'success', text: res.message })
   } catch (err) {
     set(noticeAtom, {
@@ -145,11 +169,11 @@ async function runPlannedItem(item: KanbanItem): Promise<void> {
   }
 }
 
-async function openChat(item: KanbanItem): Promise<void> {
+async function openChat(target: { botName: string; chatId?: string | null }): Promise<void> {
   try {
     const res = await plugin.request('fleet.openBotChat', {
-      botName: item.botName,
-      chatId: item.chatId
+      botName: target.botName,
+      chatId: target.chatId ?? null
     })
     if (!res.opened && res.error) {
       set(noticeAtom, { tone: 'danger', text: res.error })
@@ -177,6 +201,16 @@ async function createPlannedTask(): Promise<void> {
       runImmediately: false
     })
     if (res.board) set(boardAtom, res.board)
+    if (!res.ok) {
+      set(noticeAtom, {
+        tone: res.requiresChat ? 'warning' : 'danger',
+        text: res.message,
+        openChat: res.requiresChat
+          ? { botName: res.botName ?? botName, chatId: res.chatId ?? null }
+          : undefined
+      })
+      return
+    }
     set(newTaskTitleAtom, '')
     set(newTaskDoneMeansAtom, '')
     set(noticeAtom, { tone: 'success', text: res.message })
@@ -483,7 +517,12 @@ export default function FleetKanbanPanel() {
   return (
     <Stack gap="sm">
       <Row justify="between" align="center" gap="xs" wrap>
-        <Heading level={2}>Fleet Kanban</Heading>
+        <Row gap="xs" align="center" wrap>
+          <Heading level={2}>Fleet Kanban</Heading>
+          {board?.environment ? (
+            <Badge tone="accent">{`Env: ${board.environment}`}</Badge>
+          ) : null}
+        </Row>
         <Row gap="xs" align="center" wrap>
           {summary && summary.needsYou > 0 ? (
             <Badge tone="warning">{summary.needsYou} Needs you</Badge>
@@ -513,10 +552,29 @@ export default function FleetKanbanPanel() {
       </Button>
 
       {notice ? (
-        <Callout tone={notice.tone} title={notice.tone === 'success' ? 'Fleet updated' : 'Action failed'}>
+        <Callout
+          tone={notice.tone}
+          title={
+            notice.tone === 'success'
+              ? 'Fleet updated'
+              : notice.tone === 'warning'
+                ? 'Complete in Bot Chat'
+                : 'Action failed'
+          }
+        >
           <Stack gap="xs">
             <Text size="xs">{notice.text}</Text>
-            <Row justify="end">
+            <Row justify="end" gap="xs" wrap>
+              {notice.openChat ? (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  icon="open-external"
+                  onPress={() => openChat(notice.openChat!)}
+                >
+                  Open Chat
+                </Button>
+              ) : null}
               <Button size="xs" variant="ghost" onPress={() => set(noticeAtom, null)}>
                 Dismiss
               </Button>

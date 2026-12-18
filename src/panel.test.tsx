@@ -443,3 +443,50 @@ test('wraps long 90-120 char Needs you option labels outside buttons while keepi
   assert.deepEqual(panel.warnings, [])
   assert.deepEqual(panel.refusals, [])
 })
+
+test('shows Env badge when monitoring a paired remote environment and Open Chat fallback notice on chat_required replies', async () => {
+  const board: BoardState = {
+    ...makeSampleBoard(),
+    environment: 'studio-host'
+  }
+  const openedChats: unknown[] = []
+  const host = mockHost({
+    requests: {
+      'fleet.getBoardState': () => board,
+      'fleet.answerNeedsYou': () => ({
+        ok: false,
+        mode: 'chat_required',
+        requiresChat: true,
+        botName: 'Atlas',
+        chatId: 'chat-a',
+        message:
+          "Replying to item #117 directly isn't permitted from a standalone worker. Use Open Chat to answer Atlas.",
+        board
+      }),
+      'fleet.openBotChat': (input) => {
+        openedChats.push(input)
+        return { opened: true }
+      }
+    }
+  })
+
+  panel = await mount(panelModule, { host })
+  assert.ok(panel.find({ text: 'Env: studio-host' }))
+
+  await panel.press({ role: 'button', text: 'Deploy now (Recommended)' })
+  assert.ok(panel.find({ text: /Complete in Bot Chat/ }))
+  assert.ok(
+    panel.find({
+      text: "Replying to item #117 directly isn't permitted from a standalone worker. Use Open Chat to answer Atlas."
+    })
+  )
+
+  const openChatButtons = panel.findAll({ role: 'button', text: 'Open Chat' })
+  assert.ok(openChatButtons.length >= 1)
+  await panel.press(openChatButtons[0])
+  assert.deepEqual(openedChats, [{ botName: 'Atlas', chatId: 'chat-a' }])
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+  assert.deepEqual(panel.refusals, [])
+})

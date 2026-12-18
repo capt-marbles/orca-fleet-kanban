@@ -1,5 +1,6 @@
 // Interactive full-width custom editor client for .orcaboard files.
 import type { EditorSession } from 'orca/frame'
+import { renderPreservingScroll } from './board-scroll.ts'
 import {
   DEFAULT_BOARD_DOC,
   loadBoardCachedFirst,
@@ -23,6 +24,12 @@ interface ModalState {
   error?: string
 }
 
+interface NoticeState {
+  tone: 'ok' | 'error'
+  text: string
+  openChat?: { botName: string; chatId: string | null }
+}
+
 interface UiState {
   board: BoardState | null
   doc: BoardFileDoc
@@ -33,7 +40,7 @@ interface UiState {
   expandedSubtasks: Set<string>
   customReplies: Record<string, string>
   subtaskDrafts: Record<string, string>
-  notice: { tone: 'ok' | 'error'; text: string } | null
+  notice: NoticeState | null
   modal: ModalState | null
   dragItemUid: string | null
 }
@@ -63,6 +70,7 @@ const state: UiState = {
 
 let docSession: EditorSession<BoardFileDoc> | null = null
 let noticeTimer: ReturnType<typeof setTimeout> | null = null
+let lastRenderedHtml: string | null = null
 
 function escapeHtml(text: string): string {
   return text
@@ -95,13 +103,20 @@ function formatFutureWake(ts: number | null | undefined): string {
   return `wakes in ${Math.round(diffHr / 24)}d`
 }
 
-function setNotice(tone: 'ok' | 'error', text: string): void {
-  state.notice = { tone, text }
+function setNotice(
+  tone: 'ok' | 'error',
+  text: string,
+  openChat?: { botName: string; chatId: string | null }
+): void {
+  state.notice = openChat ? { tone, text, openChat } : { tone, text }
   if (noticeTimer) clearTimeout(noticeTimer)
-  noticeTimer = setTimeout(() => {
-    state.notice = null
-    render()
-  }, 5000)
+  noticeTimer = setTimeout(
+    () => {
+      state.notice = null
+      render()
+    },
+    openChat ? 10_000 : 5000
+  )
   render()
 }
 
@@ -149,6 +164,16 @@ async function runPlanned(item: KanbanItem): Promise<void> {
       doneMeans: item.doneMeans
     })
     if (res.board) state.board = res.board
+    if (!res.ok) {
+      setNotice(
+        'error',
+        res.message,
+        res.requiresChat
+          ? { botName: res.botName ?? item.botName, chatId: res.chatId ?? item.chatId }
+          : undefined
+      )
+      return
+    }
     setNotice('ok', res.message)
   } catch (err) {
     setNotice('error', err instanceof Error ? err.message : 'Failed to run item')
@@ -173,8 +198,18 @@ async function answerNeedsYou(item: KanbanItem, answer: string, prompt?: string)
       answer: trimmed,
       questionPrompt: prompt
     })
-    delete state.customReplies[item.uid]
     if (res.board) state.board = res.board
+    if (!res.ok) {
+      setNotice(
+        'error',
+        res.message,
+        res.requiresChat
+          ? { botName: res.botName ?? item.botName, chatId: res.chatId ?? item.chatId }
+          : undefined
+      )
+      return
+    }
+    delete state.customReplies[item.uid]
     setNotice('ok', res.message)
   } catch (err) {
     setNotice('error', err instanceof Error ? err.message : 'Failed to send answer')
@@ -229,6 +264,16 @@ async function moveItemToStatus(
     }
     if (res.board) state.board = res.board
     state.modal = null
+    if (!res.ok) {
+      setNotice(
+        'error',
+        res.message,
+        res.requiresChat
+          ? { botName: res.botName ?? item.botName, chatId: res.chatId ?? item.chatId }
+          : undefined
+      )
+      return
+    }
     setNotice('ok', res.message)
   } catch (err) {
     setNotice('error', err instanceof Error ? err.message : 'Failed to move item')
@@ -271,11 +316,11 @@ async function deleteSubtask(uid: string, subtaskId: string): Promise<void> {
   }
 }
 
-async function openBotChat(item: KanbanItem): Promise<void> {
+async function openBotChat(target: { botName: string; chatId?: string | null }): Promise<void> {
   try {
     const res = await orca.plugin.request('fleet.openBotChat', {
-      botName: item.botName,
-      chatId: item.chatId
+      botName: target.botName,
+      chatId: target.chatId ?? null
     })
     if (!res.opened && res.error) {
       setNotice('error', res.error)
@@ -422,7 +467,7 @@ function renderQuestionBox(item: KanbanItem, busy: boolean): string {
   const contextText = q?.context || q?.text || ''
   return `
     <div class="question-box">
-      ${contextText ? `<div class="question-context">${escapeHtml(contextText)}</div>` : ''}
+      ${contextText ? `<div class="question-context" data-scroll-key="qctx-${escapeHtml(item.uid)}">${escapeHtml(contextText)}</div>` : ''}
       ${decisionsHtml}
       <form class="custom-reply-form" data-form="custom-reply" data-uid="${escapeHtml(item.uid)}" data-prompt="${escapeHtml(primaryPrompt)}">
         <input
@@ -559,7 +604,7 @@ function renderBoardView(items: KanbanItem[], pendingCreations: PendingCreatedIt
                 </div>
                 <span class="col-count">${totalCount}</span>
               </header>
-              <div class="column-body" data-drop-status="${col.cli}">
+              <div class="column-body" data-drop-status="${col.cli}" data-scroll-key="col-${col.status}">
                 ${colPending.map(renderPendingCreationCard).join('')}
                 ${
                   colItems.length > 0
@@ -868,8 +913,14 @@ function render(): void {
           ? `[data-draft-subtask="${activeFocusEl.dataset.draftSubtask}"]`
           : null
   const selStart = activeFocusEl && 'selectionStart' in activeFocusEl ? activeFocusEl.selectionStart : null
+  const selEnd = activeFocusEl && 'selectionEnd' in activeFocusEl ? activeFocusEl.selectionEnd : selStart
 
-  root.innerHTML = `
+  const activeEnv = (board?.environment ?? '').trim()
+  const envBadgeHtml = activeEnv
+    ? `<span class="env-badge" title="Monitoring paired Orca environment">Env: ${escapeHtml(activeEnv)}</span>`
+    : ''
+
+  const nextHtml = `
     <header class="topbar">
       <div class="topbar-row">
         <div class="brand-group">
@@ -877,6 +928,7 @@ function render(): void {
             <span class="brand-icon">▦</span>
             <span>ORCA FLEET KANBAN</span>
           </div>
+          ${envBadgeHtml}
           <div class="stat-strip">
             <span class="stat-chip ${summary.needsYou > 0 ? 'is-needs' : ''}">${summary.needsYou} Needs you</span>
             <span class="stat-chip ${summary.inProgress > 0 ? 'is-active' : ''}">${summary.inProgress} Active</span>
@@ -913,7 +965,7 @@ function render(): void {
         </div>
       </div>
 
-      <div class="bot-strip">
+      <div class="bot-strip" data-scroll-key="bot-strip">
         <button
           type="button"
           class="bot-pill ${state.doc.selectedBot === 'all' ? 'is-active' : ''}"
@@ -931,12 +983,19 @@ function render(): void {
       state.notice
         ? `<div class="notice-bar is-${state.notice.tone}">
             <span>${escapeHtml(state.notice.text)}</span>
-            <button type="button" class="btn-ghost" data-action="dismiss-notice">×</button>
+            <div class="notice-actions">
+              ${
+                state.notice.openChat
+                  ? `<button type="button" class="btn" data-action="notice-open-chat" data-bot="${escapeHtml(state.notice.openChat.botName)}" data-chat-id="${escapeHtml(state.notice.openChat.chatId ?? '')}">Open Chat ↗</button>`
+                  : ''
+              }
+              <button type="button" class="btn-ghost" data-action="dismiss-notice">×</button>
+            </div>
           </div>`
         : ''
     }
 
-    <main class="main-viewport">
+    <main class="main-viewport" data-scroll-key="main-viewport">
       ${
         !board && state.loading
           ? `<div class="boot-state"><span class="boot-dot"></span><span>Loading fleet items across all bots…</span></div>`
@@ -949,19 +1008,26 @@ function render(): void {
     ${renderModal()}
   `
 
-  if (activeFocusSelector) {
-    const nextEl = root.querySelector(activeFocusSelector) as HTMLInputElement | null
-    if (nextEl) {
-      nextEl.focus()
+  const result = renderPreservingScroll({
+    root,
+    html: nextHtml,
+    lastHtml: lastRenderedHtml,
+    win: typeof window !== 'undefined' ? window : null,
+    afterSwap: () => {
+      if (!activeFocusSelector) return
+      const nextEl = root.querySelector(activeFocusSelector) as HTMLInputElement | null
+      if (!nextEl) return
+      nextEl.focus({ preventScroll: true })
       if (typeof selStart === 'number') {
         try {
-          nextEl.setSelectionRange(selStart, selStart)
+          nextEl.setSelectionRange(selStart, typeof selEnd === 'number' ? selEnd : selStart)
         } catch {
           // ignore non-text inputs
         }
       }
     }
-  }
+  })
+  lastRenderedHtml = result.html
 }
 
 function wireEvents(): void {
@@ -1057,6 +1123,12 @@ function wireEvents(): void {
         if (item) void openBotChat(item)
         break
       }
+      case 'notice-open-chat': {
+        const botName = btn.dataset.bot ?? ''
+        const chatId = btn.dataset.chatId || null
+        if (botName) void openBotChat({ botName, chatId })
+        break
+      }
       case 'open-external': {
         const url = btn.dataset.url ?? ''
         if (url && orca.shell) {
@@ -1144,6 +1216,16 @@ function wireEvents(): void {
         })
         .then((res) => {
           if (res.board) state.board = res.board
+          if (!res.ok) {
+            setNotice(
+              'error',
+              res.message,
+              res.requiresChat
+                ? { botName: res.botName ?? botName, chatId: res.chatId ?? null }
+                : undefined
+            )
+            return
+          }
           setNotice('ok', res.message)
         })
         .catch((err) => {
