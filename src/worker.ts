@@ -1,0 +1,1016 @@
+// Trusted Node worker for Orca Fleet Kanban: CLI aggregation, live write actions, subtasks, and status bar.
+import { mkdir, stat, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { dirname, join, relative, resolve } from 'node:path'
+import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
+import { DEFAULT_BOARD_DOC } from './board-sync.ts'
+import {
+  buildBoardState,
+  findOpenLinkedWork,
+  formatStatusBarDisplay,
+  fromCliStatus,
+  parseBotItemListResult,
+  parseBotListResult,
+  parseWorkListResult,
+  type RawItemRecord,
+  type RawItemShowResult
+} from './fleet-model.ts'
+import {
+  buildAnswerNeedsYouHandoff,
+  buildCreateItemHandoff,
+  buildMoveItemHandoff,
+  buildRunPlannedHandoff,
+  createProcessOrcaCli,
+  extractHandoffMessageId,
+  isBotChatOnlyWriteError,
+  type OrcaCliRunner
+} from './orca-cli.ts'
+import type {
+  ActionResult,
+  ActiveWorker,
+  AnswerNeedsYouInput,
+  BoardState,
+  CreateItemResult,
+  CreatePlannedItemInput,
+  KanbanItem,
+  MoveItemInput,
+  MoveItemResult,
+  OpenBoardResult,
+  OpenBotChatResult,
+  PendingAction,
+  PendingCreatedItem,
+  RunPlannedItemInput,
+  Subtask
+} from './protocol.ts'
+
+const STORAGE_SUBTASKS = 'subtasks.v1'
+const STORAGE_PENDING_ACTIONS = 'pendingActions.v1'
+const STORAGE_PENDING_CREATIONS = 'pendingCreations.v1'
+const STATUS_BAR_ID = 'fleet-kanban-status'
+const OPEN_BOARD_COMMAND = 'orca-fleet-kanban.openBoard'
+const DEFAULT_PLUGIN_KEY = 'local.fleet-kanban'
+
+export interface FleetWorkerDeps {
+  cli?: OrcaCliRunner
+  boardFilePath?: string
+  ensureBoardFile?: (path: string) => Promise<void>
+  now?: () => number
+  enablePolling?: boolean
+  pollIntervalMs?: number
+  initialPollDelayMs?: number
+}
+
+interface TimerHandle {
+  unref?: () => void
+}
+
+async function defaultEnsureBoardFile(filePath: string): Promise<void> {
+  await mkdir(dirname(filePath), { recursive: true })
+  try {
+    await stat(filePath)
+  } catch {
+    await writeFile(filePath, `${JSON.stringify(DEFAULT_BOARD_DOC, null, 2)}\n`, 'utf8')
+  }
+}
+
+function asSubtasksMap(raw: JsonValue | null): Record<string, Subtask[]> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out: Record<string, Subtask[]> = {}
+  for (const [uid, list] of Object.entries(raw)) {
+    if (!Array.isArray(list)) continue
+    out[uid] = list
+      .filter((entry): entry is Record<string, JsonValue> => Boolean(entry && typeof entry === 'object' && !Array.isArray(entry)))
+      .map((entry) => ({
+        id: typeof entry.id === 'string' ? entry.id : `st-${Math.random().toString(36).slice(2, 9)}`,
+        text: typeof entry.text === 'string' ? entry.text : '',
+        done: Boolean(entry.done),
+        createdAt: typeof entry.createdAt === 'number' ? entry.createdAt : 0
+      }))
+      .filter((entry) => entry.text.length > 0)
+  }
+  return out
+}
+
+function toPlainJson<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T
+}
+
+function asPendingActionsMap(raw: JsonValue | null): Record<string, PendingAction> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out: Record<string, PendingAction> = {}
+  for (const [uid, val] of Object.entries(raw)) {
+    if (!val || typeof val !== 'object' || Array.isArray(val)) continue
+    const rec = val as Record<string, JsonValue>
+    const kind = rec.kind === 'answer' || rec.kind === 'run' ? rec.kind : 'move'
+    const entry: PendingAction = {
+      kind,
+      sentAt: typeof rec.sentAt === 'number' ? rec.sentAt : 0,
+      baseVersion: typeof rec.baseVersion === 'number' ? rec.baseVersion : 0,
+      messageId: typeof rec.messageId === 'string' ? rec.messageId : null
+    }
+    if (typeof rec.targetStatus === 'string') {
+      entry.targetStatus = fromCliStatus(rec.targetStatus)
+    }
+    if (typeof rec.note === 'string') {
+      entry.note = rec.note
+    }
+    out[uid] = entry
+  }
+  return out
+}
+
+function asPendingCreationsList(raw: JsonValue | null): PendingCreatedItem[] {
+  if (!Array.isArray(raw)) return []
+  const out: PendingCreatedItem[] = []
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const rec = entry as Record<string, JsonValue>
+    if (typeof rec.botName !== 'string' || typeof rec.title !== 'string') continue
+    const item: PendingCreatedItem = {
+      id: typeof rec.id === 'string' ? rec.id : `pc-${Math.random().toString(36).slice(2, 9)}`,
+      botName: rec.botName,
+      title: rec.title,
+      runImmediately: Boolean(rec.runImmediately),
+      createdAt: typeof rec.createdAt === 'number' ? rec.createdAt : 0,
+      messageId: typeof rec.messageId === 'string' ? rec.messageId : null
+    }
+    if (typeof rec.description === 'string') item.description = rec.description
+    if (typeof rec.doneMeans === 'string') item.doneMeans = rec.doneMeans
+    out.push(item)
+  }
+  return out
+}
+
+function isPathInsideWorkspace(workspacePath: string, filePath: string): boolean {
+  const ws = resolve(workspacePath)
+  const target = resolve(filePath)
+  return target === ws || target.startsWith(`${ws}/`) || target.startsWith(`${ws}\\`)
+}
+
+function makeHostError(code: string, message: string): Error & { code: string } {
+  const err = new Error(message) as Error & { code: string }
+  err.code = code
+  return err
+}
+
+export interface FleetWorkerController {
+  refreshBoard(forceRefresh?: boolean): Promise<BoardState>
+  openBoard(): Promise<OpenBoardResult>
+  dispose(): void
+}
+
+let activeController: FleetWorkerController | null = null
+
+export function createFleetWorker(
+  orca: OrcaWorkerApi,
+  deps: FleetWorkerDeps = {}
+): FleetWorkerController {
+  const cli = deps.cli ?? createProcessOrcaCli()
+  const now = deps.now ?? (() => Date.now())
+  const boardFilePath = deps.boardFilePath ?? join(homedir(), '.orca', 'fleet-kanban.orcaboard')
+  const ensureBoardFile = deps.ensureBoardFile ?? defaultEnsureBoardFile
+  const pollIntervalMs = deps.pollIntervalMs ?? 20_000
+  const initialPollDelayMs = deps.initialPollDelayMs ?? 600
+
+  let lastBoardState: BoardState | null = null
+  let inFlightRefresh: Promise<BoardState> | null = null
+  let lastStatusSignature = ''
+  let disposed = false
+  let initTimer: ReturnType<typeof setTimeout> | null = null
+  let pollTimer: ReturnType<typeof setInterval> | null = null
+
+  async function updateStatusBar(board: BoardState): Promise<void> {
+    if (disposed || !orca.host.has('statusBar.update')) return
+    const display = formatStatusBarDisplay(board.summary)
+    const sig = `${display.text}|${display.tone}|${display.tooltip}`
+    if (sig === lastStatusSignature) return
+    lastStatusSignature = sig
+    try {
+      await orca.host.call('statusBar.update', {
+        id: STATUS_BAR_ID,
+        text: display.text,
+        icon: 'blocks',
+        tone: display.tone,
+        tooltip: display.tooltip,
+        visible: true
+      })
+    } catch (err) {
+      orca.log(`statusBar.update skipped: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  function broadcastBoard(board: BoardState): void {
+    if (disposed) return
+    try {
+      orca.panels.post('fleet.boardUpdated', toPlainJson(board))
+    } catch (err) {
+      orca.log(`panels.post skipped: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }
+
+  async function readSubtasksMap(): Promise<Record<string, Subtask[]>> {
+    return asSubtasksMap(await orca.storage.get(STORAGE_SUBTASKS))
+  }
+
+  async function writeSubtasksMap(map: Record<string, Subtask[]>): Promise<void> {
+    await orca.storage.set(STORAGE_SUBTASKS, toPlainJson(map) as unknown as JsonValue)
+  }
+
+  async function readPendingActions(): Promise<Record<string, PendingAction>> {
+    return asPendingActionsMap(await orca.storage.get(STORAGE_PENDING_ACTIONS))
+  }
+
+  async function writePendingActions(map: Record<string, PendingAction>): Promise<void> {
+    await orca.storage.set(STORAGE_PENDING_ACTIONS, toPlainJson(map) as unknown as JsonValue)
+  }
+
+  async function readPendingCreations(): Promise<PendingCreatedItem[]> {
+    return asPendingCreationsList(await orca.storage.get(STORAGE_PENDING_CREATIONS))
+  }
+
+  async function writePendingCreations(list: PendingCreatedItem[]): Promise<void> {
+    await orca.storage.set(STORAGE_PENDING_CREATIONS, toPlainJson(list) as unknown as JsonValue)
+  }
+
+  async function aggregateBoardState(): Promise<BoardState> {
+    const warnings: string[] = []
+    const botsEnv = await cli.runJson(['bot', 'list', '--json'])
+    if (!botsEnv.ok) {
+      warnings.push(`Failed to list bots: ${botsEnv.error?.message ?? 'unknown error'}`)
+    }
+    const bots = botsEnv.ok ? parseBotListResult(botsEnv.result) : []
+
+    const rawItemsByBot: Record<string, RawItemRecord[]> = {}
+    const workByBot: Record<string, ActiveWorker[]> = {}
+
+    await Promise.all(
+      bots.map(async (bot) => {
+        const [itemsEnv, workEnv] = await Promise.all([
+          cli.runJson(['bot', 'item', 'list', '--bot', bot.name, '--all', '--limit', '50', '--json']),
+          cli.runJson(['bot', 'work', 'list', '--bot', bot.name, '--json'])
+        ])
+
+        if (itemsEnv.ok) {
+          rawItemsByBot[bot.name] = parseBotItemListResult(itemsEnv.result)
+        } else {
+          rawItemsByBot[bot.name] = []
+          warnings.push(`Items unavailable for ${bot.name}: ${itemsEnv.error?.message ?? 'error'}`)
+        }
+
+        if (workEnv.ok) {
+          workByBot[bot.name] = parseWorkListResult(workEnv.result, bot.name)
+        } else {
+          workByBot[bot.name] = []
+        }
+      })
+    )
+
+    // Fetch full details (`orca bot item show <n> --json`) for every open needs_you item.
+    const needsYouNumbers = new Set<number>()
+    for (const rawList of Object.values(rawItemsByBot)) {
+      for (const rawItem of rawList) {
+        if (fromCliStatus(rawItem.status) === 'needs_you') {
+          needsYouNumbers.add(rawItem.number)
+        }
+      }
+    }
+
+    const showDetailsByNumber: Record<number, RawItemShowResult> = {}
+    await Promise.all(
+      Array.from(needsYouNumbers).map(async (num) => {
+        const showEnv = await cli.runJson(['bot', 'item', 'show', String(num), '--json'])
+        if (showEnv.ok && showEnv.result && typeof showEnv.result === 'object') {
+          showDetailsByNumber[num] = showEnv.result as RawItemShowResult
+        }
+      })
+    )
+
+    const [subtasksByUid, pendingActions, pendingCreations] = await Promise.all([
+      readSubtasksMap(),
+      readPendingActions(),
+      readPendingCreations()
+    ])
+
+    const { board, reconciledPendingActions, reconciledPendingCreations } = buildBoardState({
+      bots,
+      rawItemsByBot,
+      showDetailsByNumber,
+      workByBot,
+      subtasksByUid,
+      pendingActions,
+      pendingCreations,
+      warnings,
+      now: now()
+    })
+
+    // Persist reconciled optimistic state if entries cleared.
+    if (Object.keys(reconciledPendingActions).length !== Object.keys(pendingActions).length) {
+      await writePendingActions(reconciledPendingActions)
+    }
+    if (reconciledPendingCreations.length !== pendingCreations.length) {
+      await writePendingCreations(reconciledPendingCreations)
+    }
+
+    const cleanBoard = toPlainJson(board)
+    lastBoardState = cleanBoard
+    await updateStatusBar(cleanBoard)
+    return cleanBoard
+  }
+
+  async function refreshBoard(forceRefresh = true): Promise<BoardState> {
+    if (!forceRefresh && lastBoardState) {
+      return lastBoardState
+    }
+    if (!inFlightRefresh) {
+      inFlightRefresh = aggregateBoardState().finally(() => {
+        inFlightRefresh = null
+      })
+    }
+    return inFlightRefresh
+  }
+
+  async function handleBackgroundRefresh(): Promise<BoardState> {
+    const board = await refreshBoard(true)
+    broadcastBoard(board)
+    return board
+  }
+
+  async function resolveCurrentItem(number: number, uid: string): Promise<KanbanItem | null> {
+    const existing = lastBoardState?.items.find((item) => item.uid === uid || item.number === number)
+    if (existing) return existing
+    const board = await refreshBoard(true)
+    return board.items.find((item) => item.uid === uid || item.number === number) ?? null
+  }
+
+  async function sendHandoffToBot(params: {
+    botName: string
+    itemNumber?: number
+    subject: string
+    body: string
+  }): Promise<{ ok: boolean; messageId: string | null; error?: string }> {
+    const args = ['orchestration', 'send', '--to', `bot:${params.botName}`, '--type', 'handoff']
+    if (typeof params.itemNumber === 'number') {
+      args.push('--item', String(params.itemNumber))
+    }
+    args.push('--subject', params.subject, '--body', params.body, '--json')
+    const env = await cli.runJson(args)
+    if (!env.ok) {
+      return {
+        ok: false,
+        messageId: null,
+        error: env.error?.message ?? 'Failed to send handoff to bot'
+      }
+    }
+    return {
+      ok: true,
+      messageId: extractHandoffMessageId(env)
+    }
+  }
+
+  async function handleMoveItem(input: MoveItemInput): Promise<MoveItemResult> {
+    if (!input || typeof input.number !== 'number' || !input.botName || !input.toStatus) {
+      throw makeHostError('invalid_params', 'number, botName, and toStatus are required')
+    }
+
+    const targetStatus = fromCliStatus(input.toStatus)
+    if (targetStatus === 'done' && !input.force) {
+      const current = await resolveCurrentItem(input.number, input.uid)
+      if (current) {
+        const openWork = findOpenLinkedWork(current)
+        if (openWork.length > 0) {
+          return {
+            ok: false,
+            mode: 'blocked',
+            requiresForce: true,
+            openWork,
+            message: `Item #${input.number} still has ${openWork.length} open linked work item(s). Confirm force-close with a reason to proceed.`
+          }
+        }
+      }
+    }
+
+    // Attempt direct CLI write first (works if host allows owner CLI writes; otherwise cleanly falls back to bot handoff).
+    let directArgs: string[]
+    if (input.toStatus === 'done') {
+      directArgs = ['bot', 'item', 'done', String(input.number)]
+      if (input.note) directArgs.push('--note', input.note)
+      if (input.force) {
+        directArgs.push('--force', '--reason', input.reason || 'Confirmed on Fleet Kanban')
+      }
+      directArgs.push('--json')
+    } else if (input.toStatus === 'canceled') {
+      directArgs = [
+        'bot',
+        'item',
+        'cancel',
+        String(input.number),
+        '--reason',
+        input.reason || 'Canceled from Fleet Kanban'
+      ]
+      if (input.force) directArgs.push('--force')
+      directArgs.push('--json')
+    } else {
+      directArgs = [
+        'bot',
+        'item',
+        'set',
+        String(input.number),
+        '--expected-version',
+        String(input.expectedVersion),
+        '--status',
+        input.toStatus
+      ]
+      if (input.toStatus === 'waiting') {
+        directArgs.push('--note', input.note || 'Paused via Fleet Kanban')
+      } else if (input.note) {
+        directArgs.push('--comment', input.note)
+      }
+      directArgs.push('--json')
+    }
+
+    const directEnv = await cli.runJson(directArgs)
+    if (directEnv.ok) {
+      if (input.toStatus === 'in-progress' && input.wake) {
+        const wakePayload = buildRunPlannedHandoff({
+          number: input.number,
+          title: `Item #${input.number}`,
+          expectedVersion: input.expectedVersion
+        })
+        await sendHandoffToBot({
+          botName: input.botName,
+          itemNumber: input.number,
+          subject: wakePayload.subject,
+          body: wakePayload.body
+        })
+      }
+      const board = await refreshBoard(true)
+      broadcastBoard(board)
+      return {
+        ok: true,
+        mode: 'direct',
+        message: `Moved item #${input.number} to ${input.toStatus}.`,
+        board
+      }
+    }
+
+    // If direct `done` refused specifically because of open linked work, surface structured force confirmation!
+    const errText = (directEnv.error?.message ?? '').toLowerCase()
+    if (
+      input.toStatus === 'done' &&
+      !input.force &&
+      (errText.includes('--force') || errText.includes('open') || errText.includes('linked')) &&
+      !isBotChatOnlyWriteError(directEnv)
+    ) {
+      return {
+        ok: false,
+        mode: 'blocked',
+        requiresForce: true,
+        openWork: [
+          {
+            kind: 'dispatch',
+            ref: `item-${input.number}`,
+            label: directEnv.error?.message ?? 'Open linked work requires --force confirmation'
+          }
+        ],
+        message: directEnv.error?.message ?? 'Open linked work requires confirmation'
+      }
+    }
+
+    if (!isBotChatOnlyWriteError(directEnv)) {
+      throw makeHostError(
+        directEnv.error?.code === 'conflict' ? 'conflict' : 'action_failed',
+        directEnv.error?.message ?? `Failed to move item #${input.number}`
+      )
+    }
+
+    // Documented standalone fallback: Orca restricts direct `bot item` writes to a bot's own chat,
+    // so dispatch an authoritative owner handoff to the owning bot targeting `--item <number>`.
+    const handoff = buildMoveItemHandoff({
+      number: input.number,
+      expectedVersion: input.expectedVersion,
+      toStatus: input.toStatus,
+      note: input.note,
+      reason: input.reason,
+      force: input.force,
+      wake: input.wake
+    })
+    const sent = await sendHandoffToBot({
+      botName: input.botName,
+      itemNumber: input.number,
+      subject: handoff.subject,
+      body: handoff.body
+    })
+    if (!sent.ok) {
+      throw makeHostError('action_failed', sent.error ?? 'Failed to wake owning bot')
+    }
+
+    const pending = await readPendingActions()
+    const pendingEntry: PendingAction = {
+      kind: input.wake ? 'run' : 'move',
+      targetStatus,
+      sentAt: now(),
+      baseVersion: input.expectedVersion,
+      messageId: sent.messageId
+    }
+    const noteText = input.note ?? input.reason
+    if (noteText) pendingEntry.note = noteText
+    pending[input.uid] = pendingEntry
+    await writePendingActions(pending)
+
+    const board = await refreshBoard(true)
+    broadcastBoard(board)
+    return {
+      ok: true,
+      mode: 'handoff',
+      messageId: sent.messageId,
+      message: `Sent transition (${input.toStatus}) to ${input.botName} for item #${input.number}.`,
+      board
+    }
+  }
+
+  async function handleRunPlannedItem(input: RunPlannedItemInput): Promise<ActionResult> {
+    if (!input || typeof input.number !== 'number' || !input.botName) {
+      throw makeHostError('invalid_params', 'number and botName are required')
+    }
+
+    // Try direct set first if permitted, then ALWAYS wake the owning bot with handoff!
+    const directEnv = await cli.runJson([
+      'bot',
+      'item',
+      'set',
+      String(input.number),
+      '--expected-version',
+      String(input.expectedVersion),
+      '--status',
+      'in-progress',
+      '--json'
+    ])
+    const directWorked = directEnv.ok
+    if (!directWorked && !isBotChatOnlyWriteError(directEnv)) {
+      throw makeHostError(
+        directEnv.error?.code === 'conflict' ? 'conflict' : 'action_failed',
+        directEnv.error?.message ?? `Failed to start item #${input.number}`
+      )
+    }
+
+    const handoff = buildRunPlannedHandoff({
+      number: input.number,
+      title: input.title,
+      expectedVersion: input.expectedVersion,
+      doneMeans: input.doneMeans
+    })
+    const sent = await sendHandoffToBot({
+      botName: input.botName,
+      itemNumber: input.number,
+      subject: handoff.subject,
+      body: handoff.body
+    })
+    if (!sent.ok) {
+      throw makeHostError('action_failed', sent.error ?? `Failed to wake ${input.botName}`)
+    }
+
+    if (!directWorked) {
+      const pending = await readPendingActions()
+      pending[input.uid] = {
+        kind: 'run',
+        targetStatus: 'in_progress',
+        sentAt: now(),
+        baseVersion: input.expectedVersion,
+        messageId: sent.messageId
+      }
+      await writePendingActions(pending)
+    }
+
+    const board = await refreshBoard(true)
+    broadcastBoard(board)
+    return {
+      ok: true,
+      mode: directWorked ? 'direct' : 'handoff',
+      messageId: sent.messageId,
+      message: `Woke ${input.botName} to run item #${input.number}.`,
+      board
+    }
+  }
+
+  async function handleAnswerNeedsYou(input: AnswerNeedsYouInput): Promise<ActionResult> {
+    const answer = (input?.answer ?? '').trim()
+    if (!input || typeof input.number !== 'number' || !input.botName || !answer) {
+      throw makeHostError('invalid_params', 'number, botName, and non-empty answer are required')
+    }
+
+    const directEnv = await cli.runJson([
+      'bot',
+      'item',
+      'set',
+      String(input.number),
+      '--expected-version',
+      String(input.expectedVersion),
+      '--status',
+      'in-progress',
+      '--comment',
+      answer,
+      '--json'
+    ])
+    const directWorked = directEnv.ok
+    if (!directWorked && !isBotChatOnlyWriteError(directEnv)) {
+      throw makeHostError(
+        directEnv.error?.code === 'conflict' ? 'conflict' : 'action_failed',
+        directEnv.error?.message ?? `Failed to answer item #${input.number}`
+      )
+    }
+
+    const handoff = buildAnswerNeedsYouHandoff({
+      number: input.number,
+      title: input.title,
+      expectedVersion: input.expectedVersion,
+      answer,
+      questionPrompt: input.questionPrompt
+    })
+    const sent = await sendHandoffToBot({
+      botName: input.botName,
+      itemNumber: input.number,
+      subject: handoff.subject,
+      body: handoff.body
+    })
+    if (!sent.ok) {
+      throw makeHostError('action_failed', sent.error ?? `Failed to deliver answer to ${input.botName}`)
+    }
+
+    if (!directWorked) {
+      const pending = await readPendingActions()
+      pending[input.uid] = {
+        kind: 'answer',
+        targetStatus: 'in_progress',
+        note: answer,
+        sentAt: now(),
+        baseVersion: input.expectedVersion,
+        messageId: sent.messageId
+      }
+      await writePendingActions(pending)
+    }
+
+    const board = await refreshBoard(true)
+    broadcastBoard(board)
+    return {
+      ok: true,
+      mode: directWorked ? 'direct' : 'handoff',
+      messageId: sent.messageId,
+      message: `Sent your answer to ${input.botName} for item #${input.number}.`,
+      board
+    }
+  }
+
+  async function handleCreatePlannedItem(input: CreatePlannedItemInput): Promise<CreateItemResult> {
+    const botName = (input?.botName ?? '').trim()
+    const title = (input?.title ?? '').trim()
+    if (!botName || !title) {
+      throw makeHostError('invalid_params', 'botName and title are required')
+    }
+
+    const cliStatus = input.runImmediately ? 'in-progress' : 'planned'
+    const directArgs = [
+      'bot',
+      'item',
+      'add',
+      '--title',
+      title,
+      '--for',
+      `bot:${botName}`,
+      '--status',
+      cliStatus
+    ]
+    if (input.description?.trim()) {
+      directArgs.push('--description', input.description.trim())
+    }
+    if (input.doneMeans?.trim()) {
+      directArgs.push('--done-means', input.doneMeans.trim())
+    }
+    directArgs.push('--json')
+
+    const directEnv = await cli.runJson(directArgs)
+    if (directEnv.ok) {
+      const board = await refreshBoard(true)
+      broadcastBoard(board)
+      return {
+        ok: true,
+        mode: 'direct',
+        message: `Created ${cliStatus} item "${title}" for ${botName}.`,
+        board
+      }
+    }
+
+    if (!isBotChatOnlyWriteError(directEnv)) {
+      throw makeHostError(
+        'action_failed',
+        directEnv.error?.message ?? `Failed to create item for ${botName}`
+      )
+    }
+
+    const handoff = buildCreateItemHandoff({
+      title,
+      description: input.description?.trim() || undefined,
+      doneMeans: input.doneMeans?.trim() || undefined,
+      runImmediately: Boolean(input.runImmediately)
+    })
+    const sent = await sendHandoffToBot({
+      botName,
+      subject: handoff.subject,
+      body: handoff.body
+    })
+    if (!sent.ok) {
+      throw makeHostError('action_failed', sent.error ?? `Failed to send task to ${botName}`)
+    }
+
+    const pendingCreation: PendingCreatedItem = {
+      id: `pc-${now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+      botName,
+      title,
+      runImmediately: Boolean(input.runImmediately),
+      createdAt: now(),
+      messageId: sent.messageId
+    }
+    if (input.description?.trim()) pendingCreation.description = input.description.trim()
+    if (input.doneMeans?.trim()) pendingCreation.doneMeans = input.doneMeans.trim()
+    const existingPending = await readPendingCreations()
+    existingPending.unshift(pendingCreation)
+    await writePendingCreations(existingPending)
+
+    const board = await refreshBoard(true)
+    broadcastBoard(board)
+    return {
+      ok: true,
+      mode: 'handoff',
+      messageId: sent.messageId,
+      pendingCreation,
+      message: `Queued new ${cliStatus} task "${title}" for ${botName}.`,
+      board
+    }
+  }
+
+  function applySubtasksToCachedBoard(uid: string, subtasks: Subtask[]): BoardState | null {
+    if (!lastBoardState) return null
+    const done = subtasks.filter((s) => s.done).length
+    const nextItems = lastBoardState.items.map((item) =>
+      item.uid === uid
+        ? {
+            ...item,
+            subtasks: subtasks.map((s) => ({ ...s })),
+            subtaskProgress: { done, total: subtasks.length }
+          }
+        : item
+    )
+    lastBoardState = {
+      ...lastBoardState,
+      items: nextItems
+    }
+    return lastBoardState
+  }
+
+  async function handleAddSubtask(input: { uid: string; text: string }) {
+    const uid = (input?.uid ?? '').trim()
+    const text = (input?.text ?? '').trim()
+    if (!uid || !text) {
+      throw makeHostError('invalid_params', 'uid and non-empty text are required')
+    }
+    const map = await readSubtasksMap()
+    const list = map[uid] ? [...map[uid]] : []
+    list.push({
+      id: `st-${now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+      text,
+      done: false,
+      createdAt: now()
+    })
+    map[uid] = list
+    await writeSubtasksMap(map)
+    const board = applySubtasksToCachedBoard(uid, list)
+    if (board) broadcastBoard(board)
+    return { uid, subtasks: list, board }
+  }
+
+  async function handleToggleSubtask(input: { uid: string; subtaskId: string }) {
+    const uid = (input?.uid ?? '').trim()
+    const subtaskId = (input?.subtaskId ?? '').trim()
+    if (!uid || !subtaskId) {
+      throw makeHostError('invalid_params', 'uid and subtaskId are required')
+    }
+    const map = await readSubtasksMap()
+    const list = (map[uid] ?? []).map((st) =>
+      st.id === subtaskId ? { ...st, done: !st.done } : st
+    )
+    map[uid] = list
+    await writeSubtasksMap(map)
+    const board = applySubtasksToCachedBoard(uid, list)
+    if (board) broadcastBoard(board)
+    return { uid, subtasks: list, board }
+  }
+
+  async function handleDeleteSubtask(input: { uid: string; subtaskId: string }) {
+    const uid = (input?.uid ?? '').trim()
+    const subtaskId = (input?.subtaskId ?? '').trim()
+    if (!uid || !subtaskId) {
+      throw makeHostError('invalid_params', 'uid and subtaskId are required')
+    }
+    const map = await readSubtasksMap()
+    const list = (map[uid] ?? []).filter((st) => st.id !== subtaskId)
+    if (list.length > 0) {
+      map[uid] = list
+    } else {
+      delete map[uid]
+    }
+    await writeSubtasksMap(map)
+    const board = applySubtasksToCachedBoard(uid, list)
+    if (board) broadcastBoard(board)
+    return { uid, subtasks: list, board }
+  }
+
+  async function resolvePluginKey(): Promise<string> {
+    const env = await cli.runJson(['plugin', 'list', '--json'])
+    if (env.ok && env.result && typeof env.result === 'object') {
+      const plugins = (env.result as { plugins?: unknown }).plugins
+      if (Array.isArray(plugins)) {
+        for (const p of plugins) {
+          if (!p || typeof p !== 'object') continue
+          const rec = p as Record<string, unknown>
+          const key = typeof rec.pluginKey === 'string' ? rec.pluginKey : typeof rec.key === 'string' ? rec.key : ''
+          if (key.endsWith('.fleet-kanban')) return key
+        }
+      }
+    }
+    return DEFAULT_PLUGIN_KEY
+  }
+
+  async function openBoard(): Promise<OpenBoardResult> {
+    try {
+      await ensureBoardFile(boardFilePath)
+    } catch (err) {
+      return {
+        opened: false,
+        path: boardFilePath,
+        method: 'failed',
+        error: `Could not create ${boardFilePath}: ${err instanceof Error ? err.message : String(err)}`
+      }
+    }
+
+    // Prefer native host API `editor.open` when a workspace contains ~/.orca/fleet-kanban.orcaboard.
+    if (orca.host.has('workspace.list') && orca.host.has('editor.open')) {
+      try {
+        const wsResult = await orca.host.call('workspace.list')
+        const matchingWs = wsResult.workspaces.find(
+          (ws) =>
+            (ws.hostId === null || ws.hostId === 'local') &&
+            isPathInsideWorkspace(ws.path, boardFilePath)
+        )
+        if (matchingWs) {
+          const relPath = relative(resolve(matchingWs.path), resolve(boardFilePath)).replace(/\\/g, '/')
+          if (relPath && !relPath.startsWith('..')) {
+            await orca.host.call('editor.open', {
+              workspaceId: matchingWs.id,
+              path: relPath
+            })
+            return { opened: true, path: boardFilePath, method: 'editor.open' }
+          }
+        }
+      } catch (err) {
+        orca.log(`editor.open fallback: ${err instanceof Error ? err.message : String(err)}`)
+      }
+    }
+
+    // Fallback: `orca plugin open <plugin-key> --editor <path>` opens ~/.orca as a folder workspace if needed.
+    const pluginKey = await resolvePluginKey()
+    const openEnv = await cli.runJson(['plugin', 'open', pluginKey, '--editor', boardFilePath, '--json'])
+    if (openEnv.ok) {
+      return { opened: true, path: boardFilePath, method: 'plugin.open' }
+    }
+
+    return {
+      opened: false,
+      path: boardFilePath,
+      method: 'failed',
+      error: openEnv.error?.message ?? 'Failed to open Fleet Kanban Board'
+    }
+  }
+
+  async function handleOpenBotChat(input: {
+    botName: string
+    chatId?: string | null
+  }): Promise<OpenBotChatResult> {
+    const botName = (input?.botName ?? '').trim()
+    if (!botName) {
+      throw makeHostError('invalid_params', 'botName is required')
+    }
+
+    let chatId = (input.chatId ?? '').trim()
+    if (!chatId) {
+      const chatsEnv = await cli.runJson(['bot', 'chats', '--bot', botName, '--json'])
+      if (chatsEnv.ok && chatsEnv.result && typeof chatsEnv.result === 'object') {
+        const chats = (chatsEnv.result as { chats?: unknown }).chats
+        if (Array.isArray(chats) && chats.length > 0) {
+          const home = chats.find(
+            (c) => c && typeof c === 'object' && (c as Record<string, unknown>).kind === 'home'
+          ) as Record<string, unknown> | undefined
+          const first = (home ?? chats[0]) as Record<string, unknown> | undefined
+          if (first && typeof first.id === 'string') {
+            chatId = first.id
+          }
+        }
+      }
+    }
+
+    if (!chatId) {
+      return { opened: false, error: `Could not locate a chat for ${botName}` }
+    }
+
+    const openEnv = await cli.runJson([
+      'bot',
+      'chats',
+      'open',
+      chatId,
+      '--bot',
+      botName,
+      '--focus',
+      '--json'
+    ])
+    if (!openEnv.ok) {
+      return {
+        opened: false,
+        error: openEnv.error?.message ?? `Could not open chat for ${botName}`
+      }
+    }
+    return { opened: true }
+  }
+
+  // Register panel/editor RPC handlers
+  const disposables = [
+    orca.panels.handle('fleet.getBoardState', async (input) =>
+      refreshBoard(input?.forceRefresh !== false)
+    ),
+    orca.panels.handle('fleet.refresh', async () => handleBackgroundRefresh()),
+    orca.panels.handle('fleet.moveItem', async (input) => handleMoveItem(input)),
+    orca.panels.handle('fleet.runPlannedItem', async (input) => handleRunPlannedItem(input)),
+    orca.panels.handle('fleet.answerNeedsYou', async (input) => handleAnswerNeedsYou(input)),
+    orca.panels.handle('fleet.createPlannedItem', async (input) => handleCreatePlannedItem(input)),
+    orca.panels.handle('fleet.addSubtask', async (input) => handleAddSubtask(input)),
+    orca.panels.handle('fleet.toggleSubtask', async (input) => handleToggleSubtask(input)),
+    orca.panels.handle('fleet.deleteSubtask', async (input) => handleDeleteSubtask(input)),
+    orca.panels.handle('fleet.openBoard', async () => openBoard()),
+    orca.panels.handle('fleet.openBotChat', async (input) => handleOpenBotChat(input)),
+    orca.commands.register(OPEN_BOARD_COMMAND, async () => {
+      const res = await openBoard()
+      return res.opened
+        ? `Opened Fleet Kanban Board (${res.path})`
+        : res.error ?? 'Could not open Fleet Kanban Board'
+    })
+  ]
+
+  // Background status bar polling (unref'd so tests never hang; cleared in deactivate)
+  if (deps.enablePolling !== false) {
+    initTimer = setTimeout(() => {
+      if (disposed) return
+      void refreshBoard(true)
+        .then((board) => broadcastBoard(board))
+        .catch(() => {})
+    }, initialPollDelayMs)
+    ;(initTimer as unknown as TimerHandle).unref?.()
+
+    pollTimer = setInterval(() => {
+      if (disposed) return
+      void refreshBoard(true)
+        .then((board) => broadcastBoard(board))
+        .catch(() => {})
+    }, pollIntervalMs)
+    ;(pollTimer as unknown as TimerHandle).unref?.()
+  }
+
+  return {
+    refreshBoard,
+    openBoard,
+    dispose() {
+      disposed = true
+      if (initTimer) {
+        clearTimeout(initTimer)
+        initTimer = null
+      }
+      if (pollTimer) {
+        clearInterval(pollTimer)
+        pollTimer = null
+      }
+      for (const d of disposables) {
+        try {
+          d.dispose()
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+}
+
+export default function activate(orca: OrcaWorkerApi): void {
+  activeController?.dispose()
+  activeController = createFleetWorker(orca)
+}
+
+export function deactivate(): void {
+  activeController?.dispose()
+  activeController = null
+}

@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "title": "Orca Fleet Kanban",
+  "view": "board",
+  "selectedBot": "all",
+  "showDone": false,
+  "search": "",
+  "collapsedColumns": []
+}

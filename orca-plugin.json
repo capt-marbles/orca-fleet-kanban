@@ -1,0 +1,105 @@
+{
+  "manifestVersion": 2,
+  "id": "fleet-kanban",
+  "name": "Orca Fleet Kanban",
+  "version": "0.2.0",
+  "description": "Live agent-execution Kanban board and sidebar triage across all Orca bots — Needs you quick replies, active workers, subtask checklists, and one-click Run/Wake.",
+  "license": "MIT",
+  "author": {
+    "name": "Andrew Walker",
+    "url": "https://github.com/capt-marbles"
+  },
+  "repository": "https://github.com/capt-marbles/orca-fleet-kanban",
+  "homepage": "https://github.com/capt-marbles/orca-fleet-kanban",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Orca Fleet Kanban board showing Needs you quick replies, active workers with subtask progress, Waiting timers, and Planned Run cards"
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshot-board.png",
+      "alt": "Orca Fleet Kanban board view in dark theme with Needs you decision cards, active worker badges, Waiting schedules, and Planned Run buttons",
+      "caption": "Board view — Needs you quick replies, live workers, and one-click Run",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/screenshot-list.png",
+      "alt": "Orca Fleet Kanban list view with a pinned Needs you action rail above grouped In progress, Waiting, and Planned task rows",
+      "caption": "List view — pinned Needs you action rail and grouped status rows",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/screenshot-sidebar.png",
+      "alt": "Orca workspace with the Fleet Kanban right-sidebar triage panel, Needs you quick replies, status tabs, and live status bar indicator",
+      "caption": "Right-sidebar triage panel and live status bar indicator",
+      "theme": "dark"
+    }
+  ],
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "fleet-kanban",
+        "title": "Fleet Kanban",
+        "icon": "blocks",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "fleet-kanban-board",
+        "title": "Fleet Kanban Board",
+        "extensions": [
+          ".orcaboard"
+        ],
+        "entry": "src/board.html",
+        "priority": "default",
+        "contentKind": "text",
+        "frame": "any"
+      }
+    ],
+    "newFiles": [
+      {
+        "id": "fleet-kanban-board",
+        "title": "Fleet Kanban Board",
+        "extension": ".orcaboard",
+        "template": "templates/default.orcaboard"
+      }
+    ],
+    "commands": [
+      {
+        "id": "orca-fleet-kanban.openBoard",
+        "title": "Open Fleet Kanban Board",
+        "when": "global"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "fleet-kanban-status",
+        "text": "Fleet Kanban",
+        "icon": "blocks",
+        "tone": "neutral",
+        "tooltip": "Open Orca Fleet Kanban Board",
+        "command": "orca-fleet-kanban.openBoard"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    }
+  ]
+}
