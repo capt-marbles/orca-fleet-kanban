@@ -4,6 +4,23 @@ import { homedir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import type { PluginRequestInput, PluginRequestOutput, PluginRequests } from 'orca'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
+import {
+  appendActionQueueRequest,
+  AutomationTriggerCoalescer,
+  DEFAULT_ACTION_QUEUE_DIR,
+  extractAutomationRunId,
+  findRecentDuplicateRequest,
+  generateRequestId,
+  readActionQueueConfig,
+  readActionQueueSnapshot,
+  resolveItemDispatchState,
+  TRIGGER_COALESCE_MS,
+  type ActionQueueConfig,
+  type ActionQueueKind,
+  type ActionQueueRequest,
+  type ActionQueueSnapshot,
+  type SshExecRunner
+} from './action-queue.ts'
 import { DEFAULT_BOARD_DOC } from './board-sync.ts'
 import {
   buildBoardState,
@@ -59,6 +76,9 @@ export interface FleetWorkerDeps {
   cli?: OrcaCliRunner
   boardFilePath?: string
   botsRootDir?: string
+  actionQueueDir?: string
+  sshRunner?: SshExecRunner
+  triggerCoalesceMs?: number
   ensureBoardFile?: (path: string) => Promise<void>
   now?: () => number
   enablePolling?: boolean
@@ -356,6 +376,9 @@ export function createFleetWorker(
   const now = deps.now ?? (() => Date.now())
   const boardFilePath = deps.boardFilePath ?? join(homedir(), '.orca', 'fleet-kanban.orcaboard')
   const botsRootDir = deps.botsRootDir ?? join(homedir(), '.orca', 'bots')
+  const actionQueueDir = deps.actionQueueDir ?? DEFAULT_ACTION_QUEUE_DIR
+  const sshRunner = deps.sshRunner
+  const triggerCoalesceMs = deps.triggerCoalesceMs ?? TRIGGER_COALESCE_MS
   const ensureBoardFile = deps.ensureBoardFile ?? defaultEnsureBoardFile
   const pollIntervalMs = deps.pollIntervalMs ?? 20_000
   const initialPollDelayMs = deps.initialPollDelayMs ?? 600
@@ -368,6 +391,26 @@ export function createFleetWorker(
   let pollTimer: ReturnType<typeof setInterval> | null = null
   let activeEnvironment = ''
   let environmentPromise: Promise<string> | null = null
+  const runIdByRequestId = new Map<string, string>()
+
+  const triggerCoalescer = new AutomationTriggerCoalescer({
+    coalesceMs: triggerCoalesceMs,
+    now,
+    runAutomation: async (automationId) => {
+      const env = await runBotCliJson(['automations', 'run', automationId, '--json'])
+      if (!env.ok) {
+        return {
+          ok: false,
+          runId: null,
+          error: env.error?.message ?? `Failed to trigger responder automation ${automationId}`
+        }
+      }
+      return {
+        ok: true,
+        runId: extractAutomationRunId(env)
+      }
+    }
+  })
 
   async function readConfiguredEnvironment(): Promise<string> {
     try {
@@ -501,12 +544,31 @@ export function createFleetWorker(
       })
     )
 
-    const [subtasksByUid, pendingActions, pendingCreations] = await Promise.all([
+    const [subtasksByUid, pendingActions, pendingCreations, queueSnapshot] = await Promise.all([
       readSubtasksMap(),
       readPendingActions(),
-      readPendingCreations()
+      readPendingCreations(),
+      (async (): Promise<ActionQueueSnapshot | null> => {
+        try {
+          const cfg = await readActionQueueConfig(actionQueueDir)
+          if (!cfg.responderAutomationId && !cfg.remoteHost) {
+            return await readActionQueueSnapshot({ queueDir: actionQueueDir })
+          }
+          return await readActionQueueSnapshot({
+            queueDir: actionQueueDir,
+            remoteHost: cfg.remoteHost,
+            sshRunner
+          })
+        } catch (err) {
+          orca.log(
+            `action queue read skipped: ${err instanceof Error ? err.message : String(err)}`
+          )
+          return null
+        }
+      })()
     ])
 
+    const currentNow = now()
     const { board, reconciledPendingActions, reconciledPendingCreations } = buildBoardState({
       bots,
       rawItemsByBot,
@@ -517,8 +579,20 @@ export function createFleetWorker(
       pendingCreations,
       warnings,
       environment: envName || null,
-      now: now()
+      now: currentNow
     })
+
+    if (queueSnapshot) {
+      for (const item of board.items) {
+        const dispatchState = resolveItemDispatchState(item, queueSnapshot, currentNow)
+        if (dispatchState) {
+          const knownRunId = runIdByRequestId.get(dispatchState.requestId) ?? null
+          item.dispatchState = knownRunId ? { ...dispatchState, runId: knownRunId } : dispatchState
+        } else {
+          item.dispatchState = null
+        }
+      }
+    }
 
     // Persist reconciled optimistic state if entries cleared.
     if (Object.keys(reconciledPendingActions).length !== Object.keys(pendingActions).length) {
@@ -585,12 +659,170 @@ export function createFleetWorker(
     }
   }
 
+  function formatDispatchedMessage(
+    kind: ActionQueueKind,
+    botName: string,
+    itemNumber: number,
+    deduped: boolean
+  ): string {
+    const prefix = deduped ? 'Already queued → Dispatched' : 'Queued → Dispatched'
+    switch (kind) {
+      case 'answer':
+        return `${prefix} reply to ${botName} for item #${itemNumber}.`
+      case 'run':
+        return `${prefix} Run to ${botName} for item #${itemNumber}.`
+      case 'wake':
+        return `${prefix} Wake to ${botName} for item #${itemNumber}.`
+    }
+  }
+
+  async function dispatchViaActionQueue(params: {
+    config: ActionQueueConfig
+    kind: ActionQueueKind
+    uid: string
+    itemNumber: number
+    botName: string
+    title: string
+    answer: string
+    question: string
+    itemVersion: number
+    questionEventId?: string | null
+  }): Promise<ActionResult> {
+    const currentNow = now()
+    const snapshot = await readActionQueueSnapshot({
+      queueDir: actionQueueDir,
+      remoteHost: params.config.remoteHost,
+      sshRunner
+    })
+
+    const existing = findRecentDuplicateRequest(
+      snapshot,
+      {
+        botName: params.botName,
+        itemNumber: params.itemNumber,
+        kind: params.kind,
+        answer: params.answer,
+        itemVersion: params.itemVersion
+      },
+      currentNow
+    )
+
+    if (existing) {
+      const board = await refreshBoard(true)
+      broadcastBoard(board)
+      return {
+        ok: true,
+        mode: 'dispatched',
+        dispatched: true,
+        queued: true,
+        deduped: true,
+        requestId: existing.id,
+        runId: runIdByRequestId.get(existing.id) ?? null,
+        message: formatDispatchedMessage(params.kind, params.botName, params.itemNumber, true),
+        board
+      }
+    }
+
+    const request: ActionQueueRequest = {
+      id: generateRequestId(currentNow),
+      ts: currentNow,
+      kind: params.kind,
+      itemNumber: params.itemNumber,
+      botName: params.botName,
+      title: params.title,
+      answer: params.answer,
+      question: params.question,
+      itemVersion: params.itemVersion
+    }
+    if (params.questionEventId) {
+      request.questionEventId = params.questionEventId
+    }
+
+    await appendActionQueueRequest({
+      queueDir: actionQueueDir,
+      request,
+      remoteHost: params.config.remoteHost,
+      sshRunner
+    })
+
+    const triggerRes = await triggerCoalescer.trigger(params.config.responderAutomationId)
+    if (triggerRes.runId) {
+      runIdByRequestId.set(request.id, triggerRes.runId)
+    }
+
+    const board = await refreshBoard(true)
+    const targetItem = board.items.find(
+      (item) =>
+        item.uid === params.uid ||
+        (item.number === params.itemNumber &&
+          item.botName.toLowerCase() === params.botName.toLowerCase())
+    )
+    if (targetItem && !targetItem.dispatchState) {
+      targetItem.dispatchState = {
+        requestId: request.id,
+        kind: params.kind,
+        status: 'queued',
+        ts: request.ts,
+        appliedAt: null,
+        answer: request.answer || null,
+        result: null,
+        error: null,
+        runId: triggerRes.runId
+      }
+    }
+    broadcastBoard(board)
+
+    if (!triggerRes.ok) {
+      return {
+        ok: false,
+        mode: 'dispatched',
+        dispatched: false,
+        queued: true,
+        requestId: request.id,
+        runId: null,
+        message: `Queued ${params.kind} for #${params.itemNumber}, but failed to trigger responder automation: ${triggerRes.error ?? 'unknown error'}`,
+        board
+      }
+    }
+
+    return {
+      ok: true,
+      mode: 'dispatched',
+      dispatched: true,
+      queued: true,
+      requestId: request.id,
+      runId: triggerRes.runId,
+      message: formatDispatchedMessage(params.kind, params.botName, params.itemNumber, false),
+      board
+    }
+  }
+
   async function handleMoveItem(input: MoveItemInput): Promise<MoveItemResult> {
     if (!input || typeof input.number !== 'number' || !input.botName || !input.toStatus) {
       throw makeHostError('invalid_params', 'number, botName, and toStatus are required')
     }
 
     const targetStatus = fromCliStatus(input.toStatus)
+    const currentForWake =
+      input.toStatus === 'in-progress'
+        ? lastBoardState?.items.find((item) => item.uid === input.uid || item.number === input.number)
+        : undefined
+    if (input.toStatus === 'in-progress' && (input.wake || currentForWake?.status === 'waiting')) {
+      const queueConfig = await readActionQueueConfig(actionQueueDir)
+      if (queueConfig.responderAutomationId) {
+        return dispatchViaActionQueue({
+          config: queueConfig,
+          kind: 'wake',
+          uid: input.uid,
+          itemNumber: input.number,
+          botName: input.botName,
+          title: currentForWake?.title ?? `Item #${input.number}`,
+          answer: input.note?.trim() ?? '',
+          question: currentForWake?.waitingNote ?? '',
+          itemVersion: input.expectedVersion
+        })
+      }
+    }
     if (targetStatus === 'done' && !input.force) {
       const current = await resolveCurrentItem(input.number, input.uid)
       if (current) {
@@ -766,6 +998,21 @@ export function createFleetWorker(
       throw makeHostError('invalid_params', 'number and botName are required')
     }
 
+    const queueConfig = await readActionQueueConfig(actionQueueDir)
+    if (queueConfig.responderAutomationId) {
+      return dispatchViaActionQueue({
+        config: queueConfig,
+        kind: 'run',
+        uid: input.uid,
+        itemNumber: input.number,
+        botName: input.botName,
+        title: input.title,
+        answer: '',
+        question: '',
+        itemVersion: input.expectedVersion
+      })
+    }
+
     // Try direct set first if permitted, then attempt wake handoff when supported.
     const directEnv = await runBotCliJson([
       'bot',
@@ -852,6 +1099,29 @@ export function createFleetWorker(
     const answer = (input?.answer ?? '').trim()
     if (!input || typeof input.number !== 'number' || !input.botName || !answer) {
       throw makeHostError('invalid_params', 'number, botName, and non-empty answer are required')
+    }
+
+    const queueConfig = await readActionQueueConfig(actionQueueDir)
+    if (queueConfig.responderAutomationId) {
+      const current = lastBoardState?.items.find(
+        (item) => item.uid === input.uid || item.number === input.number
+      )
+      return dispatchViaActionQueue({
+        config: queueConfig,
+        kind: 'answer',
+        uid: input.uid,
+        itemNumber: input.number,
+        botName: input.botName,
+        title: input.title,
+        answer,
+        question:
+          input.questionPrompt ??
+          current?.question?.decisions[0]?.prompt ??
+          current?.question?.text ??
+          '',
+        itemVersion: input.expectedVersion,
+        questionEventId: current?.question?.eventId ?? null
+      })
     }
 
     const directEnv = await runBotCliJson([
@@ -1422,6 +1692,7 @@ export function createFleetWorker(
     openBoard,
     dispose() {
       disposed = true
+      triggerCoalescer.dispose()
       if (initTimer) {
         clearTimeout(initTimer)
         initTimer = null

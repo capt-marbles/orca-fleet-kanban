@@ -136,6 +136,22 @@ function toggleCardExpanded(uid: string): void {
   })
 }
 
+function hasActiveDispatch(item: KanbanItem): boolean {
+  return Boolean(item.dispatchState && item.dispatchState.status !== 'failed')
+}
+
+function updatePostActionFeedback(
+  uid: string,
+  res: { dispatched?: boolean; message: string; board?: BoardState | null }
+): void {
+  const refreshed = res.board?.items.find((i) => i.uid === uid)
+  if (res.dispatched && refreshed?.dispatchState) {
+    setCardFeedback(uid, null)
+  } else {
+    setCardFeedback(uid, { tone: 'success', text: res.message })
+  }
+}
+
 async function answerNeedsYou(item: KanbanItem, answer: string, prompt?: string): Promise<void> {
   const trimmed = answer.trim()
   if (!trimmed) {
@@ -180,7 +196,7 @@ async function answerNeedsYou(item: KanbanItem, answer: string, prompt?: string)
       delete next[item.uid]
       return next
     })
-    setCardFeedback(item.uid, { tone: 'success', text: res.message })
+    updatePostActionFeedback(item.uid, res)
     set(noticeAtom, { tone: 'success', text: res.message })
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Failed to send reply'
@@ -196,7 +212,7 @@ async function runPlannedItem(item: KanbanItem): Promise<void> {
   setItemBusy(item.uid, true)
   setCardFeedback(item.uid, {
     tone: 'accent',
-    text: `Starting #${item.number} with ${item.botName}…`
+    text: `Sending Run for #${item.number} to ${item.botName}…`
   })
   try {
     const res = await plugin.request('fleet.runPlannedItem', {
@@ -221,7 +237,7 @@ async function runPlannedItem(item: KanbanItem): Promise<void> {
       set(noticeAtom, { tone, text: res.message, openChat: openChatTarget })
       return
     }
-    setCardFeedback(item.uid, { tone: 'success', text: res.message })
+    updatePostActionFeedback(item.uid, res)
     set(noticeAtom, { tone: 'success', text: res.message })
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Failed to wake bot'
@@ -237,7 +253,7 @@ async function wakeWaitingItem(item: KanbanItem): Promise<void> {
   setItemBusy(item.uid, true)
   setCardFeedback(item.uid, {
     tone: 'accent',
-    text: `Waking ${item.botName} on #${item.number}…`
+    text: `Sending Wake for #${item.number} to ${item.botName}…`
   })
   try {
     const res = await plugin.request('fleet.moveItem', {
@@ -262,7 +278,7 @@ async function wakeWaitingItem(item: KanbanItem): Promise<void> {
       set(noticeAtom, { tone, text: res.message, openChat: openChatTarget })
       return
     }
-    setCardFeedback(item.uid, { tone: 'success', text: res.message })
+    updatePostActionFeedback(item.uid, res)
     set(noticeAtom, { tone: 'success', text: res.message })
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Failed to wake waiting item'
@@ -354,6 +370,48 @@ export function setup(ctx: PanelContext): void {
     })
   )
   void refreshBoard(false)
+}
+
+function renderDispatchBadge(item: KanbanItem) {
+  const ds = item.dispatchState
+  if (!ds) return null
+  const tone =
+    ds.status === 'failed' ? 'danger' : ds.status === 'dispatched' ? 'success' : 'accent'
+  const pillLabel =
+    ds.status === 'queued'
+      ? 'Queued'
+      : ds.status === 'claiming'
+        ? 'Claiming'
+        : ds.status === 'dispatched'
+          ? 'Dispatched'
+          : 'Failed'
+  const answerSuffix = ds.kind === 'answer' && ds.answer ? ` · "${ds.answer}"` : ''
+  const detailText =
+    ds.status === 'failed'
+      ? ds.error || 'Dispatch failed — retry or Open Chat'
+      : ds.status === 'dispatched'
+        ? `Dispatched to ${item.botName}${answerSuffix}`
+        : `Queued → Dispatched to ${item.botName}${answerSuffix}`
+
+  return (
+    <Box
+      direction="column"
+      gap="xs"
+      padding="xs"
+      border={tone}
+      radius="sm"
+      background="muted"
+      width="100%"
+      minWidth={0}
+    >
+      <Row gap="xs" align="center" wrap>
+        <Badge tone={tone}>{pillLabel}</Badge>
+        <Text size="xs" tone={tone} weight="medium">
+          {detailText}
+        </Text>
+      </Row>
+    </Box>
+  )
 }
 
 function renderCardFeedbackBanner(uid: string, feedback: CardFeedback | undefined) {
@@ -491,6 +549,11 @@ function renderNeedsYouCard(
 ) {
   const primaryDecision = item.question?.decisions[0]
   const extraDecisions = Math.max(0, (item.question?.decisions.length ?? 0) - 1)
+  const dispatched = hasActiveDispatch(item)
+  const locked = isBusy || dispatched
+  const submittedAnswer =
+    dispatched && item.dispatchState?.kind === 'answer' ? (item.dispatchState.answer ?? '').trim() : ''
+
   return (
     <Box
       key={`needs-${item.uid}`}
@@ -513,6 +576,8 @@ function renderNeedsYouCard(
 
       <Link onPress={() => toggleCardExpanded(item.uid)}>{item.title}</Link>
 
+      {renderDispatchBadge(item)}
+
       {item.pendingAction ? (
         <Text size="xs" tone="accent" weight="medium">
           Sent reply — syncing with {item.botName}
@@ -525,18 +590,21 @@ function renderNeedsYouCard(
             {primaryDecision.prompt}
           </Text>
           <Stack gap="xs">
-            {primaryDecision.options.map((opt, idx) =>
-              isShortOptionLabel(opt.label, opt.recommended) ? (
+            {primaryDecision.options.map((opt, idx) => {
+              const isSubmittedOption = Boolean(submittedAnswer && opt.label.trim() === submittedAnswer)
+              return isShortOptionLabel(opt.label, opt.recommended) ? (
                 <Button
                   key={`opt-${item.uid}-${idx}`}
                   size="xs"
-                  variant={opt.recommended ? 'solid' : 'outline'}
-                  tone={opt.recommended ? 'warning' : 'neutral'}
-                  disabled={isBusy}
+                  variant={isSubmittedOption || opt.recommended ? 'solid' : 'outline'}
+                  tone={isSubmittedOption ? 'success' : opt.recommended ? 'warning' : 'neutral'}
+                  disabled={locked}
                   tooltip={opt.detail}
                   onPress={() => answerNeedsYou(item, opt.label, primaryDecision.prompt)}
                 >
-                  {formatShortOptionButtonLabel(opt.label, opt.recommended)}
+                  {isSubmittedOption
+                    ? `${opt.label} (Dispatched ✓)`
+                    : formatShortOptionButtonLabel(opt.label, opt.recommended)}
                 </Button>
               ) : (
                 <Box
@@ -544,15 +612,15 @@ function renderNeedsYouCard(
                   direction="column"
                   gap="xs"
                   padding="xs"
-                  border={opt.recommended ? 'warning' : true}
+                  border={isSubmittedOption ? 'success' : opt.recommended ? 'warning' : true}
                   radius="sm"
-                  background={opt.recommended ? 'muted' : 'none'}
+                  background={isSubmittedOption || opt.recommended ? 'muted' : 'none'}
                   width="100%"
                   minWidth={0}
                 >
                   <Link
                     onPress={() => {
-                      if (!isBusy) void answerNeedsYou(item, opt.label, primaryDecision.prompt)
+                      if (!locked) void answerNeedsYou(item, opt.label, primaryDecision.prompt)
                     }}
                   >
                     {opt.label}
@@ -563,7 +631,9 @@ function renderNeedsYouCard(
                     </Text>
                   ) : null}
                   <Row justify="between" align="center" gap="xs" wrap>
-                    {opt.recommended ? (
+                    {isSubmittedOption ? (
+                      <Badge tone="success">Dispatched ✓</Badge>
+                    ) : opt.recommended ? (
                       <Badge tone="warning">Recommended</Badge>
                     ) : (
                       <Text size="xs" muted>
@@ -572,18 +642,18 @@ function renderNeedsYouCard(
                     )}
                     <Button
                       size="xs"
-                      variant={opt.recommended ? 'solid' : 'outline'}
-                      tone={opt.recommended ? 'warning' : 'neutral'}
-                      disabled={isBusy}
+                      variant={isSubmittedOption || opt.recommended ? 'solid' : 'outline'}
+                      tone={isSubmittedOption ? 'success' : opt.recommended ? 'warning' : 'neutral'}
+                      disabled={locked}
                       tooltip={opt.label}
                       onPress={() => answerNeedsYou(item, opt.label, primaryDecision.prompt)}
                     >
-                      {`Choose ${idx + 1}`}
+                      {isSubmittedOption ? 'Dispatched' : `Choose ${idx + 1}`}
                     </Button>
                   </Row>
                 </Box>
               )
-            )}
+            })}
           </Stack>
           {extraDecisions > 0 ? (
             <Text size="xs" muted>
@@ -603,13 +673,13 @@ function renderNeedsYouCard(
             label={`Reply to item #${item.number}`}
             labelHidden
             value={draft}
-            placeholder="Custom reply…"
-            disabled={isBusy}
+            placeholder={dispatched ? `Dispatched to ${item.botName}…` : 'Custom reply…'}
+            disabled={locked}
             onChange={(val) =>
               update(replyDraftsAtom, (prev) => ({ ...prev, [item.uid]: val }))
             }
             onSubmit={(val) => {
-              void answerNeedsYou(item, val, primaryDecision?.prompt)
+              if (!locked) void answerNeedsYou(item, val, primaryDecision?.prompt)
             }}
           />
         </Box>
@@ -617,10 +687,10 @@ function renderNeedsYouCard(
           size="xs"
           variant="solid"
           tone="accent"
-          disabled={isBusy || !draft.trim()}
+          disabled={locked || !draft.trim()}
           onPress={() => answerNeedsYou(item, draft, primaryDecision?.prompt)}
         >
-          Send
+          {isBusy ? 'Sending…' : dispatched ? 'Dispatched' : 'Send'}
         </Button>
       </Row>
 
@@ -689,6 +759,8 @@ function renderCompactItemCard(
         </Row>
       ) : null}
 
+      {renderDispatchBadge(item)}
+
       {item.pendingAction ? (
         <Text size="xs" tone="accent" weight="medium">
           Syncing {item.pendingAction.kind} with {item.botName}…
@@ -743,10 +815,14 @@ function renderCompactItemCard(
             variant="solid"
             tone="success"
             icon="play"
-            disabled={isBusy}
+            disabled={isBusy || (hasActiveDispatch(item) && item.dispatchState?.kind === 'run')}
             onPress={() => runPlannedItem(item)}
           >
-            Run
+            {isBusy
+              ? 'Sending…'
+              : hasActiveDispatch(item) && item.dispatchState?.kind === 'run'
+                ? 'Dispatched'
+                : 'Run'}
           </Button>
         ) : item.status === 'waiting' ? (
           <Button
@@ -754,10 +830,14 @@ function renderCompactItemCard(
             variant="outline"
             tone="accent"
             icon="play"
-            disabled={isBusy}
+            disabled={isBusy || (hasActiveDispatch(item) && item.dispatchState?.kind === 'wake')}
             onPress={() => wakeWaitingItem(item)}
           >
-            Wake
+            {isBusy
+              ? 'Sending…'
+              : hasActiveDispatch(item) && item.dispatchState?.kind === 'wake'
+                ? 'Dispatched'
+                : 'Wake'}
           </Button>
         ) : null}
       </Row>

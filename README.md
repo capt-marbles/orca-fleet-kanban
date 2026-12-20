@@ -63,7 +63,22 @@ Orca Fleet Kanban runs with the **`trusted-worker`** execution profile so its No
 ### Read / Write CLI Behavior
 
 - **Reads**: Queries `orca bot list --json`, `orca bot item list --bot <name> --all --json`, `orca bot work list --bot <name> --json`, and `orca bot item show <n> --json` (for `Needs you` decision details) in parallel — passing `--environment <name>` whenever `orcaEnvironment` is configured — and keeps an instant warmed cache (`forceRefresh: false`) paired with background refreshes that preserve scroll positions.
-- **Writes**: Orca restricts direct `orca bot item add|set|done|cancel` mutations to a bot's own chat session. From a standalone plugin worker, write actions (`Run`, `Needs you` quick reply, status drag, `+ New Task`) attempt the direct CLI first, fall back cleanly when supported, and surface an inline notice with a one-click **Open Chat** action whenever the Orca runtime does not permit standalone worker mutations.
+- **Writes**: Orca restricts direct `orca bot item add|set|done|cancel` mutations to a bot's own chat session. By default, standalone write actions attempt the direct CLI first and fall back cleanly to an inline notice with a one-click **Open Chat** shortcut.
+
+### Optional On-Demand Automation Dispatcher
+
+To enable true 1-click **Needs you** replies, custom replies, **Run** (Planned), and **Wake** (Waiting) without jumping out of the board to Bot Chat, configure an optional action-queue hook at `~/.orca/fleet-kanban-actions/config.json` (read dynamically on every action and refresh — no plugin restart required):
+
+```json
+{
+  "responderAutomationId": "00000000-0000-4000-8000-000000000000",
+  "remoteHost": ""
+}
+```
+
+- When `responderAutomationId` is set, clicking an option, Send, Run, or Wake deduplicates recent clicks (60s window), appends a JSONL request to `~/.orca/fleet-kanban-actions/requests.jsonl`, triggers `orca automations run <responderAutomationId> --json` (forwarding `--environment <orcaEnvironment>` when set, with 1.5s leading+trailing coalescing), and renders live `Queued` / `Claiming` / `Dispatched` / `Failed` badges read from `applied.json` directly on each card.
+- When monitoring a paired remote host from a laptop, set `remoteHost` (e.g. `user@remote-host`) to write `requests.jsonl` and read `requests.jsonl` + `applied.json` over non-interactive SSH (`ssh -o BatchMode=yes -o ConnectTimeout=8 -- <remoteHost> python3 -`).
+- Leave `responderAutomationId` blank (or omit `config.json`) to keep the default direct-CLI / **Open Chat** fallback behavior.
 
 ## Development & Testing
 

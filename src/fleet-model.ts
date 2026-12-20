@@ -509,7 +509,8 @@ export function buildBoardState(input: BuildBoardStateInput): {
         updatedAt: asNumber(raw.updatedAt, input.now),
         lastActivityAt: asNumber(raw.lastActivityAt, asNumber(raw.updatedAt, input.now)),
         closedAt: typeof raw.closedAt === 'number' ? raw.closedAt : null,
-        pendingAction: null
+        pendingAction: null,
+        dispatchState: null
       })
     }
   }

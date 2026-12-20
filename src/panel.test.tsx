@@ -585,3 +585,77 @@ test('clicking sidebar card titles expands details, clicking long option links s
   assert.deepEqual(panel.warnings, [])
   assert.deepEqual(panel.refusals, [])
 })
+
+test('sidebar renders inline Queued / Dispatched badges, marks submitted action, and keeps Open Chat available', async () => {
+  const initialBoard = makeSampleBoard()
+  const host = mockHost({
+    requests: {
+      'fleet.getBoardState': () => initialBoard,
+      'fleet.answerNeedsYou': () => {
+        const nextBoard = makeSampleBoard()
+        nextBoard.items[0].dispatchState = {
+          requestId: 'req-sb-1',
+          kind: 'answer',
+          status: 'dispatched',
+          ts: NOW,
+          appliedAt: NOW,
+          answer: 'Deploy now',
+          result: 'Sent to Atlas',
+          error: null,
+          runId: 'run-sb-1'
+        }
+        return {
+          ok: true,
+          mode: 'dispatched',
+          dispatched: true,
+          queued: true,
+          requestId: 'req-sb-1',
+          runId: 'run-sb-1',
+          message: 'Queued → Dispatched reply to Atlas for item #117.',
+          board: nextBoard
+        }
+      },
+      'fleet.runPlannedItem': () => {
+        const nextBoard = makeSampleBoard()
+        nextBoard.items[3].dispatchState = {
+          requestId: 'req-sb-2',
+          kind: 'run',
+          status: 'queued',
+          ts: NOW,
+          appliedAt: null,
+          answer: null,
+          result: null,
+          error: null,
+          runId: 'run-sb-2'
+        }
+        return {
+          ok: true,
+          mode: 'dispatched',
+          dispatched: true,
+          queued: true,
+          requestId: 'req-sb-2',
+          runId: 'run-sb-2',
+          message: 'Queued → Dispatched Run to Atlas for item #201.',
+          board: nextBoard
+        }
+      }
+    }
+  })
+
+  panel = await mount(panelModule, { host })
+
+  await panel.press({ role: 'button', text: 'Deploy now (Recommended)' })
+  assert.ok(panel.find({ text: 'Dispatched' }))
+  assert.ok(panel.find({ text: 'Dispatched to Atlas · "Deploy now"' }))
+  assert.ok(panel.find({ role: 'button', text: 'Deploy now (Dispatched ✓)' }))
+  assert.ok(panel.find({ role: 'button', text: 'Open Chat' }))
+
+  await panel.select({ label: 'Fleet status' }, 'planned')
+  await panel.press({ role: 'button', text: 'Run' })
+  assert.ok(panel.find({ text: 'Queued' }))
+  assert.ok(panel.find({ text: 'Queued → Dispatched to Atlas' }))
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+  assert.deepEqual(panel.refusals, [])
+})

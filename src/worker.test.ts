@@ -1,9 +1,10 @@
 // Unit tests for Orca Fleet Kanban worker, CLI normalization, write actions, subtasks, and status bar.
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
+import type { SshExecRunner } from './action-queue.ts'
 import { formatStatusBarDisplay } from './fleet-model.ts'
 import {
   cleanCliEnv,
@@ -22,6 +23,8 @@ import {
 import * as mainWorker from './worker.ts'
 
 const NOW = 1_797_614_500_000
+const ISOLATED_EMPTY_QUEUE_DIR = join(tmpdir(), 'fleet-kanban-test-isolated-empty-queue')
+const TEST_AUTOMATION_UUID = '00000000-0000-4000-8000-000000000042'
 
 function okEnv(result: unknown): CliEnvelope {
   return { ok: true, result, rawStdout: JSON.stringify({ ok: true, result }), rawStderr: '', exitCode: 0 }
@@ -436,6 +439,7 @@ describe('Fleet worker integration', () => {
         default(orca: OrcaWorkerApi) {
           controller = createFleetWorker(orca, {
             cli: fake.cli,
+            actionQueueDir: ISOLATED_EMPTY_QUEUE_DIR,
             now: () => NOW,
             enablePolling: false
           })
@@ -495,6 +499,7 @@ describe('Fleet worker integration', () => {
         default(orca: OrcaWorkerApi) {
           controller = createFleetWorker(orca, {
             cli: fake.cli,
+            actionQueueDir: ISOLATED_EMPTY_QUEUE_DIR,
             now: () => NOW,
             enablePolling: false
           })
@@ -552,6 +557,7 @@ describe('Fleet worker integration', () => {
         default(orca: OrcaWorkerApi) {
           controller = createFleetWorker(orca, {
             cli: fake.cli,
+            actionQueueDir: ISOLATED_EMPTY_QUEUE_DIR,
             now: () => NOW,
             enablePolling: false
           })
@@ -623,6 +629,7 @@ describe('Fleet worker integration', () => {
         default(orca: OrcaWorkerApi) {
           controller = createFleetWorker(orca, {
             cli: fake.cli,
+            actionQueueDir: ISOLATED_EMPTY_QUEUE_DIR,
             now: () => NOW,
             enablePolling: false
           })
@@ -705,6 +712,7 @@ describe('Fleet worker integration', () => {
         default(orca: OrcaWorkerApi) {
           controller = createFleetWorker(orca, {
             cli: fake.cli,
+            actionQueueDir: ISOLATED_EMPTY_QUEUE_DIR,
             boardFilePath: '/tmp/test-home/.orca/fleet-kanban.orcaboard',
             ensureBoardFile: async (p) => {
               ensuredPath = p
@@ -770,6 +778,7 @@ describe('Fleet worker integration', () => {
         default(orca: OrcaWorkerApi) {
           fbController = createFleetWorker(orca, {
             cli: fake.cli,
+            actionQueueDir: ISOLATED_EMPTY_QUEUE_DIR,
             boardFilePath: '/tmp/test-home/.orca/fleet-kanban.orcaboard',
             ensureBoardFile: async () => {},
             enablePolling: false
@@ -819,6 +828,7 @@ describe('Fleet worker integration', () => {
         default(orca: OrcaWorkerApi) {
           localCtrl = createFleetWorker(orca, {
             cli: localFake.cli,
+            actionQueueDir: ISOLATED_EMPTY_QUEUE_DIR,
             now: () => NOW,
             enablePolling: false
           })
@@ -853,6 +863,7 @@ describe('Fleet worker integration', () => {
         default(orca: OrcaWorkerApi) {
           remoteCtrl = createFleetWorker(orca, {
             cli: remoteFake.cli,
+            actionQueueDir: ISOLATED_EMPTY_QUEUE_DIR,
             boardFilePath: '/tmp/test-home/.orca/fleet-kanban.orcaboard',
             ensureBoardFile: async () => {},
             now: () => NOW,
@@ -920,6 +931,7 @@ describe('Fleet worker integration', () => {
           workerApi = orca
           controller = createFleetWorker(orca, {
             cli: fake.cli,
+            actionQueueDir: ISOLATED_EMPTY_QUEUE_DIR,
             now: () => NOW,
             enablePolling: false
           })
@@ -981,6 +993,7 @@ describe('Fleet worker integration', () => {
         default(orca: OrcaWorkerApi) {
           controller = createFleetWorker(orca, {
             cli: fake.cli,
+            actionQueueDir: ISOLATED_EMPTY_QUEUE_DIR,
             boardFilePath: '/tmp/test-home/.orca/fleet-kanban.orcaboard',
             ensureBoardFile: async () => {},
             now: () => NOW,
@@ -1059,6 +1072,7 @@ describe('Fleet worker integration', () => {
         default(orca: OrcaWorkerApi) {
           controller = createFleetWorker(orca, {
             cli: fake.cli,
+            actionQueueDir: ISOLATED_EMPTY_QUEUE_DIR,
             now: () => NOW,
             enablePolling: false
           })
@@ -1213,6 +1227,7 @@ describe('Fleet worker integration', () => {
             controller = createFleetWorker(orca, {
               cli,
               botsRootDir: tempBotsRoot,
+              actionQueueDir: ISOLATED_EMPTY_QUEUE_DIR,
               now: () => NOW,
               enablePolling: false
             })
@@ -1275,6 +1290,7 @@ describe('Fleet worker integration', () => {
         default(orca: OrcaWorkerApi) {
           controller = createFleetWorker(orca, {
             cli: fake.cli,
+            actionQueueDir: ISOLATED_EMPTY_QUEUE_DIR,
             now: () => clock,
             enablePolling: false
           })
@@ -1316,6 +1332,276 @@ describe('Fleet worker integration', () => {
 
     assert.deepEqual(worker.refusals, [])
     await worker.deactivate()
+  })
+
+  test('dispatches Needs you, Run, and Wake via action queue + coalesced automation run with --environment and live applied.json badges', async () => {
+    const queueDir = await mkdtemp(join(tmpdir(), 'fleet-worker-queue-'))
+    try {
+      await writeFile(
+        join(queueDir, 'config.json'),
+        JSON.stringify({ responderAutomationId: TEST_AUTOMATION_UUID }),
+        'utf8'
+      )
+
+      let clock = NOW
+      const fixtures: FakeFleetFixtures = {
+        orchestrationSendError: 'Cannot determine sender: pass --from or set ORCA_TERMINAL_HANDLE'
+      }
+      const baseFake = makeFakeCli(fixtures)
+      let autoRunSeq = 0
+      const autoCalls: string[][] = []
+      const cli: OrcaCliRunner = {
+        async runJson(args) {
+          if (args[0] === 'automations' && args[1] === 'run') {
+            autoRunSeq += 1
+            autoCalls.push([...args])
+            return okEnv({ runId: `run-${autoRunSeq}`, status: 'queued' })
+          }
+          return baseFake.cli.runJson(args)
+        }
+      }
+
+      const host = mockHost({
+        settings: { orcaEnvironment: 'studio-remote' },
+        results: { 'statusBar.update': { ok: true } }
+      })
+      let controller: ReturnType<typeof createFleetWorker> | undefined
+      const worker = await mountWorker(
+        {
+          default(orca: OrcaWorkerApi) {
+            controller = createFleetWorker(orca, {
+              cli,
+              actionQueueDir: queueDir,
+              triggerCoalesceMs: 40,
+              now: () => clock,
+              enablePolling: false
+            })
+          },
+          deactivate() {
+            controller?.dispose()
+          }
+        },
+        { host }
+      )
+
+      await worker.request('fleet.getBoardState')
+
+      // 1. Answer Needs you -> appends to requests.jsonl, triggers automation with --environment, NO chat open!
+      const ans = await worker.request('fleet.answerNeedsYou', {
+        number: 117,
+        uid: 'uid-117',
+        botName: 'Atlas',
+        title: 'Pick deployment window',
+        expectedVersion: 3,
+        answer: 'Deploy now',
+        questionPrompt: 'When should we deploy?'
+      })
+      assertStrictJsonValue(ans)
+      assert.equal(ans.ok, true)
+      assert.equal(ans.mode, 'dispatched')
+      assert.equal(ans.dispatched, true)
+      assert.equal(ans.queued, true)
+      assert.ok(typeof ans.requestId === 'string' && ans.requestId.startsWith('req-'))
+      assert.equal(ans.runId, 'run-1')
+      assert.equal(ans.board?.items.find((i) => i.number === 117)?.dispatchState?.status, 'queued')
+      assert.equal(
+        baseFake.calls.some((c) => c[0] === 'bot' && c[1] === 'chats' && c[2] === 'open'),
+        false
+      )
+      assert.equal(autoCalls.length, 1)
+      assert.deepEqual(autoCalls[0], [
+        'automations',
+        'run',
+        TEST_AUTOMATION_UUID,
+        '--environment',
+        'studio-remote',
+        '--json'
+      ])
+
+      // 2. Duplicate click within 60s -> deduped (does not append duplicate line or re-trigger)
+      clock += 5_000
+      const dup = await worker.request('fleet.answerNeedsYou', {
+        number: 117,
+        uid: 'uid-117',
+        botName: 'Atlas',
+        title: 'Pick deployment window',
+        expectedVersion: 3,
+        answer: 'Deploy now',
+        questionPrompt: 'When should we deploy?'
+      })
+      assertStrictJsonValue(dup)
+      assert.equal(dup.ok, true)
+      assert.equal(dup.deduped, true)
+      assert.equal(dup.requestId, ans.requestId)
+
+      // 3. Rapid Run (Planned) + Wake (Waiting) -> both appended, coalesced into 1 trailing trigger
+      const runRes = await worker.request('fleet.runPlannedItem', {
+        number: 201,
+        uid: 'uid-201',
+        botName: 'Atlas',
+        title: 'Write release announcement',
+        expectedVersion: 1
+      })
+      const wakeRes = await worker.request('fleet.moveItem', {
+        number: 50,
+        uid: 'uid-50',
+        botName: 'Nova',
+        expectedVersion: 4,
+        toStatus: 'in-progress',
+        wake: true
+      })
+      assertStrictJsonValue(runRes)
+      assertStrictJsonValue(wakeRes)
+      assert.equal(runRes.ok, true)
+      assert.equal(runRes.dispatched, true)
+      assert.equal(wakeRes.ok, true)
+      assert.equal(wakeRes.dispatched, true)
+
+      const lines = (await readFile(join(queueDir, 'requests.jsonl'), 'utf8'))
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as Record<string, unknown>)
+      assert.equal(lines.length, 3)
+      assert.deepEqual(
+        lines.map((l) => l.kind),
+        ['answer', 'run', 'wake']
+      )
+
+      // Wait for trailing coalescer run
+      await new Promise((r) => setTimeout(r, 80))
+      assert.equal(autoCalls.length, 3)
+
+      // 4. External automation writes applied.json -> refresh reflects dispatched badge; version bump clears it
+      await writeFile(
+        join(queueDir, 'applied.json'),
+        JSON.stringify({
+          [ans.requestId!]: {
+            status: 'dispatched',
+            appliedAt: clock + 1000,
+            result: 'Forwarded to Atlas'
+          }
+        }),
+        'utf8'
+      )
+      const boardDispatched = await worker.request('fleet.refresh')
+      assertStrictJsonValue(boardDispatched)
+      assert.equal(
+        boardDispatched.items.find((i) => i.number === 117)?.dispatchState?.status,
+        'dispatched'
+      )
+
+      fixtures.atlasVersion117 = 4
+      const boardReopened = await worker.request('fleet.refresh')
+      assert.equal(boardReopened.items.find((i) => i.number === 117)?.dispatchState, null)
+
+      // 5. Removing responderAutomationId from config.json dynamically reverts to Open Chat fallback without restart
+      await writeFile(join(queueDir, 'config.json'), JSON.stringify({ responderAutomationId: '' }), 'utf8')
+      const fallbackRes = await worker.request('fleet.answerNeedsYou', {
+        number: 117,
+        uid: 'uid-117',
+        botName: 'Atlas',
+        title: 'Pick deployment window',
+        expectedVersion: 4,
+        answer: 'Deploy now'
+      })
+      assertStrictJsonValue(fallbackRes)
+      assert.equal(fallbackRes.ok, false)
+      assert.equal(fallbackRes.mode, 'chat_required')
+      assert.equal(fallbackRes.requiresChat, true)
+
+      assert.deepEqual(worker.refusals, [])
+      await worker.deactivate()
+    } finally {
+      await rm(queueDir, { recursive: true, force: true })
+    }
+  })
+
+  test('dispatches and refreshes action queue over mocked SSH when remoteHost is configured', async () => {
+    const queueDir = await mkdtemp(join(tmpdir(), 'fleet-worker-ssh-'))
+    try {
+      await writeFile(
+        join(queueDir, 'config.json'),
+        JSON.stringify({
+          responderAutomationId: TEST_AUTOMATION_UUID,
+          remoteHost: 'dev@remote-studio.local'
+        }),
+        'utf8'
+      )
+
+      let remoteRequestsRaw = ''
+      const sshCalls: Array<{ args: string[]; stdin: string }> = []
+      const mockSsh: SshExecRunner = {
+        async exec(args, options) {
+          sshCalls.push({ args: [...args], stdin: options.stdin })
+          if (options.stdin.includes('requestsRaw')) {
+            return {
+              ok: true,
+              stdout: JSON.stringify({
+                requestsRaw: remoteRequestsRaw,
+                appliedRaw: '{}'
+              }),
+              stderr: '',
+              exitCode: 0
+            }
+          }
+          const match = options.stdin.match(/b64decode\("([A-Za-z0-9+/=]+)"\)/)
+          if (match) {
+            remoteRequestsRaw += Buffer.from(match[1], 'base64').toString('utf8')
+          }
+          return { ok: true, stdout: 'OK\n', stderr: '', exitCode: 0 }
+        }
+      }
+
+      const baseFake = makeFakeCli()
+      const cli: OrcaCliRunner = {
+        async runJson(args) {
+          if (args[0] === 'automations' && args[1] === 'run') {
+            return okEnv({ runId: 'run-ssh-1' })
+          }
+          return baseFake.cli.runJson(args)
+        }
+      }
+
+      const host = mockHost({ results: { 'statusBar.update': { ok: true } } })
+      let controller: ReturnType<typeof createFleetWorker> | undefined
+      const worker = await mountWorker(
+        {
+          default(orca: OrcaWorkerApi) {
+            controller = createFleetWorker(orca, {
+              cli,
+              actionQueueDir: queueDir,
+              sshRunner: mockSsh,
+              now: () => NOW,
+              enablePolling: false
+            })
+          },
+          deactivate() {
+            controller?.dispose()
+          }
+        },
+        { host }
+      )
+
+      const res = await worker.request('fleet.runPlannedItem', {
+        number: 201,
+        uid: 'uid-201',
+        botName: 'Atlas',
+        title: 'Write release announcement',
+        expectedVersion: 1
+      })
+      assertStrictJsonValue(res)
+      assert.equal(res.ok, true)
+      assert.equal(res.dispatched, true)
+      assert.equal(res.runId, 'run-ssh-1')
+      assert.equal(res.board?.items.find((i) => i.number === 201)?.dispatchState?.status, 'queued')
+      assert.ok(sshCalls.some((c) => c.args.includes('dev@remote-studio.local')))
+      assert.ok(remoteRequestsRaw.includes('"kind":"run"'))
+
+      assert.deepEqual(worker.refusals, [])
+      await worker.deactivate()
+    } finally {
+      await rm(queueDir, { recursive: true, force: true })
+    }
   })
 
   test('default exported worker activates and deactivates cleanly', async () => {

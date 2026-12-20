@@ -310,6 +310,10 @@ class FakeElement {
     return key in this.attrs ? this.attrs[key] : null
   }
 
+  hasAttribute(name: string): boolean {
+    return name.toLowerCase() in this.attrs
+  }
+
   addEventListener(type: string, fn: (evt: unknown) => void): void {
     const list = this.listeners.get(type) ?? []
     list.push(fn)
@@ -667,6 +671,110 @@ describe('Full-screen board DOM click dispatch', () => {
       const cardErr = env.root.querySelector('[data-card-uid="uid-186"] .card-feedback.is-error')
       assert.ok(cardErr)
       assert.match(cardErr.textContent, /Desktop window unavailable/)
+    } finally {
+      env.cleanup()
+    }
+  })
+
+  test('renders inline Dispatched pill, disables/marks submitted action, keeps Chat shortcut, and never opens chat on dispatched replies', async () => {
+    const calls: Array<{ name: string; input: unknown }> = []
+    let resolveAnswer: ((val: unknown) => void) | null = null
+    const env = createDomEnv((name, input) => {
+      calls.push({ name, input })
+      if (name === 'fleet.answerNeedsYou') {
+        return new Promise((resolve) => {
+          resolveAnswer = resolve
+        })
+      }
+      if (name === 'fleet.runPlannedItem') {
+        const nextBoard = makeSampleBoard()
+        const target = nextBoard.items.find((i) => i.uid === 'uid-201')!
+        target.dispatchState = {
+          requestId: 'req-run-1',
+          kind: 'run',
+          status: 'dispatched',
+          ts: NOW,
+          appliedAt: NOW,
+          answer: null,
+          result: 'Dispatched',
+          error: null,
+          runId: 'run-2'
+        }
+        return Promise.resolve({
+          ok: true,
+          mode: 'dispatched',
+          dispatched: true,
+          queued: true,
+          requestId: 'req-run-1',
+          runId: 'run-2',
+          message: 'Queued → Dispatched Run to Atlas for item #201.',
+          board: nextBoard
+        })
+      }
+      return Promise.resolve({ ok: true })
+    })
+
+    try {
+      __boardTestApi.state.board = makeSampleBoard()
+      __boardTestApi.render()
+
+      // Click first Needs you option -> immediate optimistic Sending… state
+      const optBtn = env.root.querySelector('.option-btn[data-option-idx="0"]')!
+      optBtn.dispatchEvent('click')
+      const busyPill = env.root.querySelector('.option-btn.is-busy .rec-pill')
+      assert.ok(busyPill)
+      assert.equal(busyPill.textContent, 'Sending…')
+
+      // Resolve with dispatched board state
+      const dispatchedBoard = makeSampleBoard()
+      const needsItem = dispatchedBoard.items.find((i) => i.uid === 'uid-117')!
+      needsItem.dispatchState = {
+        requestId: 'req-ans-1',
+        kind: 'answer',
+        status: 'queued',
+        ts: NOW,
+        appliedAt: null,
+        answer: 'Deploy now',
+        result: null,
+        error: null,
+        runId: 'run-1'
+      }
+      resolveAnswer!({
+        ok: true,
+        mode: 'dispatched',
+        dispatched: true,
+        queued: true,
+        requestId: 'req-ans-1',
+        runId: 'run-1',
+        message: 'Queued → Dispatched reply to Atlas for item #117.',
+        board: dispatchedBoard
+      })
+      await new Promise((r) => setTimeout(r, 15))
+
+      // Card shows bright inline dispatch pill, marks & disables option, and shows ok toast banner
+      const pill = env.root.querySelector('[data-card-uid="uid-117"] .dispatch-pill.is-queued')
+      assert.ok(pill)
+      assert.match(pill.textContent, /Queued → Dispatched to Atlas/)
+      const markedOpt = env.root.querySelector('[data-card-uid="uid-117"] .option-btn.is-dispatched')
+      assert.ok(markedOpt)
+      assert.ok(markedOpt.hasAttribute('disabled'))
+      assert.ok(env.root.querySelector('.notice-bar.is-ok'))
+      // Chat shortcut remains enabled on the card; openBotChat was never called
+      const chatBtn = env.root.querySelector('[data-action="open-chat"][data-uid="uid-117"]')!
+      assert.equal(chatBtn.hasAttribute('disabled'), false)
+      assert.equal(calls.some((c) => c.name === 'fleet.openBotChat'), false)
+
+      // Run Planned -> shows Dispatched pill and disables Run button
+      const runBtn = env.root.querySelector('[data-action="run-planned"][data-uid="uid-201"]')!
+      runBtn.dispatchEvent('click')
+      await new Promise((r) => setTimeout(r, 15))
+
+      const runPill = env.root.querySelector('[data-card-uid="uid-201"] .dispatch-pill.is-dispatched')
+      assert.ok(runPill)
+      assert.match(runPill.textContent, /Dispatched to Atlas/)
+      const updatedRunBtn = env.root.querySelector('[data-action="run-planned"][data-uid="uid-201"]')!
+      assert.ok(updatedRunBtn.hasAttribute('disabled'))
+      assert.match(updatedRunBtn.textContent, /Dispatched/)
     } finally {
       env.cleanup()
     }

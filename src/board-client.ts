@@ -178,11 +178,72 @@ async function triggerBackgroundRefresh(surfaceErrors = true): Promise<void> {
   }
 }
 
+function hasActiveDispatch(item: KanbanItem): boolean {
+  return Boolean(item.dispatchState && item.dispatchState.status !== 'failed')
+}
+
+function truncateInline(text: string, maxLen = 48): string {
+  const clean = text.trim()
+  if (clean.length <= maxLen) return clean
+  return `${clean.slice(0, maxLen - 1)}…`
+}
+
+function renderDispatchPill(item: KanbanItem, compact = false): string {
+  const ds = item.dispatchState
+  if (!ds) return ''
+  const answerSuffix =
+    !compact && ds.kind === 'answer' && ds.answer ? ` · "${truncateInline(ds.answer, 44)}"` : ''
+  let label: string
+  let iconHtml: string
+  switch (ds.status) {
+    case 'queued':
+      label = compact
+        ? `Queued → ${item.botName}`
+        : `Queued → Dispatched to ${item.botName}${answerSuffix}`
+      iconHtml = '<span class="dispatch-dot"></span>'
+      break
+    case 'claiming':
+      label = compact
+        ? `Dispatching → ${item.botName}`
+        : `Claiming → Dispatched to ${item.botName}…${answerSuffix}`
+      iconHtml = '<span class="dispatch-dot"></span>'
+      break
+    case 'dispatched':
+      label = compact
+        ? `✓ Dispatched to ${item.botName}`
+        : `Dispatched to ${item.botName}${answerSuffix}`
+      iconHtml = '<span class="dispatch-check">✓</span>'
+      break
+    case 'failed':
+      label = `Dispatch failed${ds.error ? `: ${truncateInline(ds.error, 64)}` : ''}`
+      iconHtml = '<span class="dispatch-check">✕</span>'
+      break
+  }
+  return `
+    <div class="dispatch-pill is-${ds.status}" data-dispatch-status="${ds.status}" role="status">
+      ${iconHtml}
+      <span class="dispatch-pill-text">${escapeHtml(label)}</span>
+    </div>
+  `
+}
+
+function updatePostActionCardNotice(
+  uid: string,
+  res: { dispatched?: boolean; message: string; board?: BoardState | null }
+): void {
+  const refreshedItem = res.board?.items.find((i) => i.uid === uid)
+  if (res.dispatched && refreshedItem?.dispatchState) {
+    delete state.cardNotices[uid]
+  } else {
+    state.cardNotices[uid] = { tone: 'ok', text: res.message }
+  }
+}
+
 async function runPlanned(item: KanbanItem): Promise<void> {
   if (state.busyItemUids.has(item.uid)) return
   state.busyItemUids.add(item.uid)
   state.busyActionByUid[item.uid] = 'run'
-  state.cardNotices[item.uid] = { tone: 'info', text: `Starting #${item.number} with ${item.botName}…` }
+  state.cardNotices[item.uid] = { tone: 'info', text: `Sending Run for #${item.number} to ${item.botName}…` }
   render()
   try {
     const res = await orca.plugin.request('fleet.runPlannedItem', {
@@ -209,7 +270,7 @@ async function runPlanned(item: KanbanItem): Promise<void> {
       setNotice(tone, res.message, chatTarget)
       return
     }
-    state.cardNotices[item.uid] = { tone: 'ok', text: res.message }
+    updatePostActionCardNotice(item.uid, res)
     setNotice('ok', res.message)
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Failed to run item'
@@ -268,7 +329,7 @@ async function answerNeedsYou(
       return
     }
     delete state.customReplies[item.uid]
-    state.cardNotices[item.uid] = { tone: 'ok', text: res.message }
+    updatePostActionCardNotice(item.uid, res)
     setNotice('ok', res.message)
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Failed to send answer'
@@ -306,7 +367,7 @@ async function moveItemToStatus(
   state.cardNotices[item.uid] = {
     tone: 'info',
     text: opts.wake
-      ? `Waking ${item.botName} on #${item.number}…`
+      ? `Sending Wake for #${item.number} to ${item.botName}…`
       : `Moving #${item.number} to ${toCli}…`
   }
   render()
@@ -349,7 +410,7 @@ async function moveItemToStatus(
       setNotice(tone, res.message, chatTarget)
       return
     }
-    state.cardNotices[item.uid] = { tone: 'ok', text: res.message }
+    updatePostActionCardNotice(item.uid, res)
     setNotice('ok', res.message)
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Failed to move item'
@@ -566,9 +627,9 @@ function renderDetailsSection(item: KanbanItem): string {
         <button type="button" class="btn btn-xs" data-action="open-chat" data-uid="${escapeHtml(item.uid)}">Open ${escapeHtml(item.botName)} Chat ↗</button>
         ${
           item.status === 'planned'
-            ? `<button type="button" class="btn btn-run" data-action="run-planned" data-uid="${escapeHtml(item.uid)}" ${busy ? 'disabled' : ''}>▷ Run</button>`
+            ? `<button type="button" class="btn btn-run" data-action="run-planned" data-uid="${escapeHtml(item.uid)}" ${busy || (hasActiveDispatch(item) && item.dispatchState?.kind === 'run') ? 'disabled' : ''}>${busy ? 'Sending…' : hasActiveDispatch(item) && item.dispatchState?.kind === 'run' ? '✓ Dispatched' : '▷ Run'}</button>`
             : item.status === 'waiting'
-              ? `<button type="button" class="btn btn-run" data-action="wake-item" data-uid="${escapeHtml(item.uid)}" ${busy ? 'disabled' : ''}>▷ Wake</button>`
+              ? `<button type="button" class="btn btn-run" data-action="wake-item" data-uid="${escapeHtml(item.uid)}" ${busy || (hasActiveDispatch(item) && item.dispatchState?.kind === 'wake') ? 'disabled' : ''}>${busy ? 'Sending…' : hasActiveDispatch(item) && item.dispatchState?.kind === 'wake' ? '✓ Dispatched' : '▷ Wake'}</button>`
               : ''
         }
       </div>
@@ -582,6 +643,10 @@ function renderQuestionBox(item: KanbanItem, busy: boolean): string {
   const draft = state.customReplies[item.uid] ?? ''
   const primaryPrompt = q?.decisions[0]?.prompt ?? ''
   const busyKey = state.busyActionByUid[item.uid] ?? ''
+  const dispatched = hasActiveDispatch(item)
+  const locked = busy || dispatched
+  const submittedAnswer =
+    dispatched && item.dispatchState?.kind === 'answer' ? (item.dispatchState.answer ?? '').trim() : ''
 
   const decisionsHtml =
     q && q.decisions.length > 0
@@ -594,17 +659,18 @@ function renderQuestionBox(item: KanbanItem, busy: boolean): string {
               .map((opt, oIdx) => {
                 const optKey = `reply:${dIdx}:${oIdx}`
                 const isThisBusy = busy && busyKey === optKey
+                const isSubmittedOption = Boolean(submittedAnswer && opt.label.trim() === submittedAnswer)
                 return `
               <button
                 type="button"
-                class="option-btn ${opt.recommended ? 'is-recommended' : ''} ${isThisBusy ? 'is-busy' : ''}"
+                class="option-btn ${opt.recommended ? 'is-recommended' : ''} ${isThisBusy ? 'is-busy' : ''} ${isSubmittedOption ? 'is-dispatched' : ''}"
                 data-action="quick-reply"
                 data-uid="${escapeHtml(item.uid)}"
                 data-decision-idx="${dIdx}"
                 data-option-idx="${oIdx}"
                 data-answer="${escapeHtml(opt.label)}"
                 data-prompt="${escapeHtml(d.prompt)}"
-                ${busy ? 'disabled' : ''}
+                ${locked ? 'disabled' : ''}
               >
                 <span class="option-label">
                   ${escapeHtml(opt.label)}
@@ -613,9 +679,11 @@ function renderQuestionBox(item: KanbanItem, busy: boolean): string {
                 ${
                   isThisBusy
                     ? '<span class="rec-pill">Sending…</span>'
-                    : opt.recommended
-                      ? '<span class="rec-pill">Rec</span>'
-                      : ''
+                    : isSubmittedOption
+                      ? '<span class="sent-pill">Dispatched ✓</span>'
+                      : opt.recommended
+                        ? '<span class="rec-pill">Rec</span>'
+                        : ''
                 }
               </button>`
               })
@@ -636,10 +704,10 @@ function renderQuestionBox(item: KanbanItem, busy: boolean): string {
           name="answer"
           value="${escapeHtml(draft)}"
           data-draft-reply="${escapeHtml(item.uid)}"
-          placeholder="Custom reply…"
-          ${busy ? 'disabled' : ''}
+          placeholder="${dispatched ? escapeHtml(`Dispatched to ${item.botName}…`) : 'Custom reply…'}"
+          ${locked ? 'disabled' : ''}
         />
-        <button type="submit" class="btn btn-primary" ${busy ? 'disabled' : ''}>${busy && busyKey === 'custom-reply' ? 'Sending…' : 'Send'}</button>
+        <button type="submit" class="btn btn-primary" ${locked ? 'disabled' : ''}>${busy && busyKey === 'custom-reply' ? 'Sending…' : dispatched ? 'Dispatched' : 'Send'}</button>
       </form>
     </div>
   `
@@ -668,6 +736,9 @@ function renderKanbanCard(item: KanbanItem): string {
   const pendingHtml = item.pendingAction
     ? `<div class="pending-badge">↻ Sent ${escapeHtml(item.pendingAction.kind)} to ${escapeHtml(item.botName)} — syncing…</div>`
     : ''
+  const dispatchHtml = renderDispatchPill(item)
+  const runDispatched = hasActiveDispatch(item) && item.dispatchState?.kind === 'run'
+  const wakeDispatched = hasActiveDispatch(item) && item.dispatchState?.kind === 'wake'
 
   const activeAuto = item.links.find((l) => l.kind === 'automation' && l.active && l.wakesAt)
   const waitingHtml =
@@ -698,6 +769,7 @@ function renderKanbanCard(item: KanbanItem): string {
       <h3 class="card-title" title="Click card to toggle details">${escapeHtml(item.title)}</h3>
 
       ${workersHtml}
+      ${dispatchHtml}
       ${pendingHtml}
       ${renderQuestionBox(item, busy)}
       ${waitingHtml}
@@ -717,9 +789,9 @@ function renderKanbanCard(item: KanbanItem): string {
         <div class="card-footer-right">
           ${
             item.status === 'planned'
-              ? `<button type="button" class="btn btn-run" data-action="run-planned" data-uid="${escapeHtml(item.uid)}" ${busy ? 'disabled' : ''}>${busy && busyKey === 'run' ? 'Running…' : '▷ Run'}</button>`
+              ? `<button type="button" class="btn btn-run ${runDispatched ? 'is-dispatched' : ''}" data-action="run-planned" data-uid="${escapeHtml(item.uid)}" ${busy || runDispatched ? 'disabled' : ''}>${busy && busyKey === 'run' ? 'Sending…' : runDispatched ? '✓ Dispatched' : '▷ Run'}</button>`
               : item.status === 'waiting'
-                ? `<button type="button" class="btn btn-run" data-action="wake-item" data-uid="${escapeHtml(item.uid)}" ${busy ? 'disabled' : ''}>${busy && busyKey === 'wake' ? 'Waking…' : '▷ Wake'}</button>`
+                ? `<button type="button" class="btn btn-run ${wakeDispatched ? 'is-dispatched' : ''}" data-action="wake-item" data-uid="${escapeHtml(item.uid)}" ${busy || wakeDispatched ? 'disabled' : ''}>${busy && busyKey === 'wake' ? 'Sending…' : wakeDispatched ? '✓ Dispatched' : '▷ Wake'}</button>`
                 : ''
           }
           <button type="button" class="btn-ghost" data-action="open-chat" data-uid="${escapeHtml(item.uid)}" title="Open bot chat in Orca">${busyKey === 'chat' ? 'Opening…' : 'Chat ↗'}</button>
@@ -794,6 +866,8 @@ function renderListRow(item: KanbanItem): string {
   const detailsExpanded = state.expandedDetails.has(item.uid)
   const { done, total } = item.subtaskProgress
   const pct = total > 0 ? Math.round((done / total) * 100) : 0
+  const runDispatched = hasActiveDispatch(item) && item.dispatchState?.kind === 'run'
+  const wakeDispatched = hasActiveDispatch(item) && item.dispatchState?.kind === 'wake'
 
   return `
     <div class="list-row ${detailsExpanded ? 'is-expanded' : ''}" data-card-uid="${escapeHtml(item.uid)}">
@@ -807,6 +881,7 @@ function renderListRow(item: KanbanItem): string {
               ? `<span class="worker-badge"><span class="worker-dot"></span>${escapeHtml(item.activeWorkers[0].agent)} working</span>`
               : ''
           }
+          ${renderDispatchPill(item, true)}
           ${
             item.pendingAction
               ? `<span class="pending-badge">↻ Syncing</span>`
@@ -824,9 +899,9 @@ function renderListRow(item: KanbanItem): string {
           }
           ${
             item.status === 'planned'
-              ? `<button type="button" class="btn btn-run" data-action="run-planned" data-uid="${escapeHtml(item.uid)}" ${busy ? 'disabled' : ''}>${busy && busyKey === 'run' ? 'Running…' : '▷ Run'}</button>`
+              ? `<button type="button" class="btn btn-run ${runDispatched ? 'is-dispatched' : ''}" data-action="run-planned" data-uid="${escapeHtml(item.uid)}" ${busy || runDispatched ? 'disabled' : ''}>${busy && busyKey === 'run' ? 'Sending…' : runDispatched ? '✓ Dispatched' : '▷ Run'}</button>`
               : item.status === 'waiting'
-                ? `<button type="button" class="btn btn-run" data-action="wake-item" data-uid="${escapeHtml(item.uid)}" ${busy ? 'disabled' : ''}>${busy && busyKey === 'wake' ? 'Waking…' : '▷ Wake'}</button>`
+                ? `<button type="button" class="btn btn-run ${wakeDispatched ? 'is-dispatched' : ''}" data-action="wake-item" data-uid="${escapeHtml(item.uid)}" ${busy || wakeDispatched ? 'disabled' : ''}>${busy && busyKey === 'wake' ? 'Sending…' : wakeDispatched ? '✓ Dispatched' : '▷ Wake'}</button>`
                 : ''
           }
           <select class="status-select" data-action="status-select" data-uid="${escapeHtml(item.uid)}" ${busy ? 'disabled' : ''}>

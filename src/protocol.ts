@@ -77,6 +77,20 @@ export interface PendingAction {
   messageId?: string | null
 }
 
+export type DispatchStatus = 'queued' | 'claiming' | 'dispatched' | 'failed'
+
+export interface ItemDispatchState {
+  requestId: string
+  kind: 'answer' | 'run' | 'wake'
+  status: DispatchStatus
+  ts: number
+  appliedAt?: number | null
+  answer?: string | null
+  result?: string | null
+  error?: string | null
+  runId?: string | null
+}
+
 export interface PendingCreatedItem {
   id: string
   botName: string
@@ -117,6 +131,7 @@ export interface KanbanItem {
   lastActivityAt: number
   closedAt: number | null
   pendingAction?: PendingAction | null
+  dispatchState?: ItemDispatchState | null
 }
 
 export interface BotSummary {
@@ -177,7 +192,12 @@ export interface MoveItemInput {
 
 export interface MoveItemResult {
   ok: boolean
-  mode: 'direct' | 'handoff' | 'blocked' | 'chat_required'
+  mode: 'direct' | 'handoff' | 'dispatched' | 'blocked' | 'chat_required'
+  dispatched?: boolean
+  queued?: boolean
+  deduped?: boolean
+  requestId?: string | null
+  runId?: string | null
   requiresForce?: boolean
   requiresChat?: boolean
   botName?: string
@@ -219,7 +239,12 @@ export interface CreatePlannedItemInput {
 
 export interface ActionResult {
   ok: boolean
-  mode: 'direct' | 'handoff' | 'chat_required'
+  mode: 'direct' | 'handoff' | 'dispatched' | 'chat_required'
+  dispatched?: boolean
+  queued?: boolean
+  deduped?: boolean
+  requestId?: string | null
+  runId?: string | null
   requiresChat?: boolean
   botName?: string
   chatId?: string | null
