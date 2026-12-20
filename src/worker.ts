@@ -1,7 +1,7 @@
 // Trusted Node worker for Orca Fleet Kanban: CLI aggregation, live write actions, subtasks, and status bar.
-import { mkdir, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, join, relative, resolve } from 'node:path'
+import { basename, dirname, join, relative, resolve } from 'node:path'
 import type { PluginRequestInput, PluginRequestOutput, PluginRequests } from 'orca'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import { DEFAULT_BOARD_DOC } from './board-sync.ts'
@@ -58,6 +58,7 @@ const DEFAULT_PLUGIN_KEY = 'local.fleet-kanban'
 export interface FleetWorkerDeps {
   cli?: OrcaCliRunner
   boardFilePath?: string
+  botsRootDir?: string
   ensureBoardFile?: (path: string) => Promise<void>
   now?: () => number
   enablePolling?: boolean
@@ -202,6 +203,137 @@ function findDeepestLocalWorkspace(
   return best ? { id: best.id, relPath: best.relPath } : null
 }
 
+function slugifyBotName(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+}
+
+export async function findBotHomeDir(
+  botsRootDir: string,
+  target: { botName: string; botId?: string | null }
+): Promise<string | null> {
+  const normalizedName = target.botName.trim().toLowerCase()
+  const normalizedId = (target.botId ?? '').trim()
+  const slug = slugifyBotName(target.botName)
+  let entries: Array<{ name: string; isDirectory(): boolean }>
+  try {
+    entries = await readdir(botsRootDir, { withFileTypes: true })
+  } catch {
+    return null
+  }
+
+  let nameMatch: string | null = null
+  let dirMatch: string | null = null
+
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue
+    const dirPath = resolve(botsRootDir, entry.name)
+    const entryLower = entry.name.toLowerCase()
+    if (!dirMatch && (entryLower === normalizedName || (slug && entryLower === slug))) {
+      dirMatch = dirPath
+    }
+    try {
+      const raw = await readFile(join(dirPath, 'bot.json'), 'utf8')
+      const parsed = JSON.parse(raw) as Record<string, unknown>
+      const fileId = typeof parsed.id === 'string' ? parsed.id.trim() : ''
+      const fileName = typeof parsed.name === 'string' ? parsed.name.trim().toLowerCase() : ''
+      if (normalizedId && fileId && fileId === normalizedId) {
+        return dirPath
+      }
+      if (!nameMatch && normalizedName && fileName === normalizedName) {
+        nameMatch = dirPath
+      }
+    } catch {
+      // ignore folders without valid bot.json
+    }
+  }
+
+  return nameMatch ?? dirMatch
+}
+
+export function findBotWorkspaceId(
+  workspaces: ReadonlyArray<{
+    id: string
+    kind?: string
+    name?: string
+    path: string
+    hostId: string | null
+  }>,
+  target: {
+    botName: string
+    botId?: string | null
+    botHomeDir?: string | null
+    botsRootDir?: string | null
+  }
+): string | null {
+  const localWorkspaces = workspaces.filter(
+    (ws) => ws.hostId === null || ws.hostId === 'local'
+  )
+  const resolvedHome = target.botHomeDir ? resolve(target.botHomeDir) : null
+  if (resolvedHome) {
+    const byPath = localWorkspaces.find((ws) => resolve(ws.path) === resolvedHome)
+    if (byPath) return byPath.id
+  }
+
+  const botId = (target.botId ?? '').trim()
+  if (botId) {
+    const byId = localWorkspaces.find(
+      (ws) =>
+        ws.id === botId ||
+        ws.id === `folder:${botId}` ||
+        ws.id === `bot:${botId}` ||
+        ws.id.endsWith(`:${botId}`)
+    )
+    if (byId) return byId.id
+  }
+
+  const normalizedName = target.botName.trim().toLowerCase()
+  const slug = slugifyBotName(target.botName)
+  const resolvedBotsRoot = target.botsRootDir ? resolve(target.botsRootDir) : null
+
+  if (resolvedBotsRoot) {
+    const inBotsRoot = localWorkspaces.find((ws) => {
+      if (!isPathInsideWorkspace(resolvedBotsRoot, ws.path)) return false
+      const wsName = (ws.name ?? '').trim().toLowerCase()
+      const wsDir = basename(resolve(ws.path)).toLowerCase()
+      return (
+        wsName === normalizedName ||
+        wsDir === normalizedName ||
+        (slug.length > 0 && wsDir === slug)
+      )
+    })
+    if (inBotsRoot) return inBotsRoot.id
+  }
+
+  const byFolderName = localWorkspaces.find(
+    (ws) =>
+      (ws.kind === 'folder' || !ws.kind) &&
+      (ws.name ?? '').trim().toLowerCase() === normalizedName
+  )
+  return byFolderName ? byFolderName.id : null
+}
+
+export function selectBotHomeChatId(chats: unknown): string {
+  if (!Array.isArray(chats) || chats.length === 0) return ''
+  const records = chats.filter(
+    (c): c is Record<string, unknown> =>
+      Boolean(c && typeof c === 'object' && typeof (c as Record<string, unknown>).id === 'string')
+  )
+  if (records.length === 0) return ''
+  const isHome = (c: Record<string, unknown>) => c.home === true || c.kind === 'home'
+  const isOpen = (c: Record<string, unknown>) => c.closed !== true
+
+  const match =
+    records.find((c) => isHome(c) && isOpen(c)) ??
+    records.find((c) => isHome(c)) ??
+    records.find((c) => isOpen(c)) ??
+    records[0]
+  return typeof match.id === 'string' ? match.id.trim() : ''
+}
+
 function makeHostError(code: string, message: string): Error & { code: string } {
   const err = new Error(message) as Error & { code: string }
   err.code = code
@@ -223,6 +355,7 @@ export function createFleetWorker(
   const cli = deps.cli ?? createProcessOrcaCli()
   const now = deps.now ?? (() => Date.now())
   const boardFilePath = deps.boardFilePath ?? join(homedir(), '.orca', 'fleet-kanban.orcaboard')
+  const botsRootDir = deps.botsRootDir ?? join(homedir(), '.orca', 'bots')
   const ensureBoardFile = deps.ensureBoardFile ?? defaultEnsureBoardFile
   const pollIntervalMs = deps.pollIntervalMs ?? 20_000
   const initialPollDelayMs = deps.initialPollDelayMs ?? 600
@@ -594,15 +727,12 @@ export function createFleetWorker(
         const current = lastBoardState?.items.find(
           (item) => item.uid === input.uid || item.number === input.number
         )
-        return {
-          ok: false,
-          mode: 'chat_required',
-          requiresChat: true,
+        return buildChatRequiredResult({
           botName: input.botName,
+          botId: current?.botId ?? null,
           chatId: current?.chatId ?? null,
-          message: `Moving item #${input.number} to ${input.toStatus} isn't permitted from a standalone worker. Use Open Chat to update ${input.botName}.`,
-          board: lastBoardState
-        }
+          actionLabel: `Moving item #${input.number} to ${input.toStatus}`
+        })
       }
       throw makeHostError('action_failed', sent.error ?? 'Failed to wake owning bot')
     }
@@ -685,15 +815,12 @@ export function createFleetWorker(
         const current = lastBoardState?.items.find(
           (item) => item.uid === input.uid || item.number === input.number
         )
-        return {
-          ok: false,
-          mode: 'chat_required',
-          requiresChat: true,
+        return buildChatRequiredResult({
           botName: input.botName,
+          botId: current?.botId ?? null,
           chatId: current?.chatId ?? null,
-          message: `Starting item #${input.number} directly isn't permitted from a standalone worker. Use Open Chat to wake ${input.botName}.`,
-          board: lastBoardState
-        }
+          actionLabel: `Starting item #${input.number} directly`
+        })
       }
       throw makeHostError('action_failed', sent.error ?? `Failed to wake ${input.botName}`)
     }
@@ -778,15 +905,12 @@ export function createFleetWorker(
         const current = lastBoardState?.items.find(
           (item) => item.uid === input.uid || item.number === input.number
         )
-        return {
-          ok: false,
-          mode: 'chat_required',
-          requiresChat: true,
+        return buildChatRequiredResult({
           botName: input.botName,
+          botId: current?.botId ?? null,
           chatId: current?.chatId ?? null,
-          message: `Replying to item #${input.number} directly isn't permitted from a standalone worker. Use Open Chat to answer ${input.botName}.`,
-          board: lastBoardState
-        }
+          actionLabel: `Replying to item #${input.number} directly`
+        })
       }
       throw makeHostError('action_failed', sent.error ?? `Failed to deliver answer to ${input.botName}`)
     }
@@ -874,15 +998,15 @@ export function createFleetWorker(
     })
     if (!sent.ok) {
       if (isStandaloneActionNotPermittedError(sent.error)) {
-        return {
-          ok: false,
-          mode: 'chat_required',
-          requiresChat: true,
+        const botRec = lastBoardState?.bots.find(
+          (b) => b.name.toLowerCase() === botName.toLowerCase()
+        )
+        return buildChatRequiredResult({
           botName,
+          botId: botRec?.id ?? null,
           chatId: null,
-          message: `Creating items directly isn't permitted from a standalone worker. Use Open Chat to queue "${title}" with ${botName}.`,
-          board: lastBoardState
-        }
+          actionLabel: `Creating item "${title}" directly`
+        })
       }
       throw makeHostError('action_failed', sent.error ?? `Failed to send task to ${botName}`)
     }
@@ -1066,8 +1190,88 @@ export function createFleetWorker(
     }
   }
 
+  async function resolveBotHomeChatId(botName: string): Promise<string> {
+    const chatsEnv = await runBotCliJson(['bot', 'chats', '--bot', botName, '--json'])
+    if (chatsEnv.ok && chatsEnv.result && typeof chatsEnv.result === 'object') {
+      return selectBotHomeChatId((chatsEnv.result as { chats?: unknown }).chats)
+    }
+    return ''
+  }
+
+  async function focusLocalBotWorkspace(params: {
+    botName: string
+    botId?: string | null
+  }): Promise<string | null> {
+    const envName = await getActiveEnvironment()
+    if (envName) return null
+    if (!orca.host.has('workspace.list') || !orca.host.has('workspace.open')) {
+      return null
+    }
+    try {
+      const [wsResult, botHomeDir] = await Promise.all([
+        orca.host.call('workspace.list'),
+        findBotHomeDir(botsRootDir, params)
+      ])
+      const workspaceId = findBotWorkspaceId(wsResult.workspaces, {
+        botName: params.botName,
+        botId: params.botId,
+        botHomeDir,
+        botsRootDir
+      })
+      if (!workspaceId) return null
+      await orca.host.call('workspace.open', { workspaceId })
+      return workspaceId
+    } catch (err) {
+      orca.log(
+        `bot workspace.open skipped for ${params.botName}: ${err instanceof Error ? err.message : String(err)}`
+      )
+      return null
+    }
+  }
+
+  async function buildChatRequiredResult(params: {
+    botName: string
+    botId?: string | null
+    chatId?: string | null
+    actionLabel: string
+  }): Promise<ActionResult> {
+    let chatOpened = false
+    let chatError: string | undefined
+    let resolvedChatId = params.chatId ?? null
+    try {
+      const opened = await handleOpenBotChat({
+        botName: params.botName,
+        botId: params.botId ?? null,
+        chatId: params.chatId ?? null
+      })
+      chatOpened = opened.opened
+      if (opened.chatId) resolvedChatId = opened.chatId
+      if (!opened.opened && opened.error) chatError = opened.error
+    } catch (err) {
+      chatError = err instanceof Error ? err.message : String(err)
+    }
+
+    const message = chatOpened
+      ? `${params.actionLabel} isn't permitted from a standalone worker — opened ${params.botName} Chat so you can finish it there (or click Open Chat).`
+      : `${params.actionLabel} isn't permitted from a standalone worker. Use Open Chat to complete it in ${params.botName}${chatError ? ` (${chatError})` : ''}.`
+
+    const result: ActionResult = {
+      ok: false,
+      mode: 'chat_required',
+      requiresChat: true,
+      botName: params.botName,
+      chatId: resolvedChatId,
+      chatOpened,
+      message,
+      board: lastBoardState
+    }
+    if (chatError) result.chatError = chatError
+    return result
+  }
+
   async function handleOpenBotChat(input: {
     botName: string
+    botId?: string | null
     chatId?: string | null
   }): Promise<OpenBotChatResult> {
     const botName = (input?.botName ?? '').trim()
@@ -1075,28 +1279,26 @@ export function createFleetWorker(
       throw makeHostError('invalid_params', 'botName is required')
     }
 
-    let chatId = (input.chatId ?? '').trim()
-    if (!chatId) {
-      const chatsEnv = await runBotCliJson(['bot', 'chats', '--bot', botName, '--json'])
-      if (chatsEnv.ok && chatsEnv.result && typeof chatsEnv.result === 'object') {
-        const chats = (chatsEnv.result as { chats?: unknown }).chats
-        if (Array.isArray(chats) && chats.length > 0) {
-          const home = chats.find(
-            (c) => c && typeof c === 'object' && (c as Record<string, unknown>).kind === 'home'
-          ) as Record<string, unknown> | undefined
-          const first = (home ?? chats[0]) as Record<string, unknown> | undefined
-          if (first && typeof first.id === 'string') {
-            chatId = first.id
-          }
-        }
-      }
-    }
+    const resolvedBotId =
+      (input.botId ?? '').trim() ||
+      lastBoardState?.bots.find((b) => b.name.toLowerCase() === botName.toLowerCase())?.id ||
+      null
+
+    // Switch Orca's active window to the bot's home folder workspace BEFORE focusing the chat tab
+    // so Orca does not stay stuck on the `.orcaboard` workspace while opening the chat in the background.
+    let focusedWorkspaceId = await focusLocalBotWorkspace({ botName, botId: resolvedBotId })
+
+    const requestedChatId = (input.chatId ?? '').trim()
+    let chatId = requestedChatId || (await resolveBotHomeChatId(botName))
 
     if (!chatId) {
+      if (focusedWorkspaceId) {
+        return { opened: true, workspaceId: focusedWorkspaceId, chatId: null }
+      }
       return { opened: false, error: `Could not locate a chat for ${botName}` }
     }
 
-    const openEnv = await runBotCliJson([
+    let openEnv = await runBotCliJson([
       'bot',
       'chats',
       'open',
@@ -1106,13 +1308,48 @@ export function createFleetWorker(
       '--focus',
       '--json'
     ])
+
+    // If an item's recorded chatId was archived or stale, retry with the bot's Home Chat.
+    if (!openEnv.ok && requestedChatId) {
+      const homeChatId = await resolveBotHomeChatId(botName)
+      if (homeChatId && homeChatId !== chatId) {
+        chatId = homeChatId
+        openEnv = await runBotCliJson([
+          'bot',
+          'chats',
+          'open',
+          chatId,
+          '--bot',
+          botName,
+          '--focus',
+          '--json'
+        ])
+      }
+    }
+
+    // Re-query workspace.list after `bot chats open` in case the folder workspace was just registered.
+    if (!focusedWorkspaceId && openEnv.ok) {
+      focusedWorkspaceId = await focusLocalBotWorkspace({ botName, botId: resolvedBotId })
+    }
+
     if (!openEnv.ok) {
+      if (focusedWorkspaceId) {
+        orca.log(
+          `bot chats open failed after focusing workspace ${focusedWorkspaceId}: ${openEnv.error?.message ?? 'unknown error'}`
+        )
+        return { opened: true, workspaceId: focusedWorkspaceId, chatId: null }
+      }
       return {
         opened: false,
         error: openEnv.error?.message ?? `Could not open chat for ${botName}`
       }
     }
-    return { opened: true }
+
+    return {
+      opened: true,
+      workspaceId: focusedWorkspaceId,
+      chatId
+    }
   }
 
   function handlePanelRequest<K extends keyof PluginRequests>(

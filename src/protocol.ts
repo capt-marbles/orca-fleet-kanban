@@ -182,6 +182,8 @@ export interface MoveItemResult {
   requiresChat?: boolean
   botName?: string
   chatId?: string | null
+  chatOpened?: boolean
+  chatError?: string
   openWork?: OpenLinkedWork[]
   message: string
   messageId?: string | null
@@ -221,6 +223,8 @@ export interface ActionResult {
   requiresChat?: boolean
   botName?: string
   chatId?: string | null
+  chatOpened?: boolean
+  chatError?: string
   message: string
   messageId?: string | null
   board?: BoardState | null
@@ -239,6 +243,8 @@ export interface OpenBoardResult {
 
 export interface OpenBotChatResult {
   opened: boolean
+  workspaceId?: string | null
+  chatId?: string | null
   error?: string
 }
 
@@ -294,7 +300,7 @@ declare module 'orca' {
       output: OpenBoardResult
     }
     'fleet.openBotChat': {
-      input: { botName: string; chatId?: string | null }
+      input: { botName: string; botId?: string | null; chatId?: string | null }
       output: OpenBotChatResult
     }
   }

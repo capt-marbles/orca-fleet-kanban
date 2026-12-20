@@ -484,7 +484,102 @@ test('shows Env badge when monitoring a paired remote environment and Open Chat 
   const openChatButtons = panel.findAll({ role: 'button', text: 'Open Chat' })
   assert.ok(openChatButtons.length >= 1)
   await panel.press(openChatButtons[0])
-  assert.deepEqual(openedChats, [{ botName: 'Atlas', chatId: 'chat-a' }])
+  assert.deepEqual(openedChats, [{ botName: 'Atlas', botId: 'bot-atlas', chatId: 'chat-a' }])
+
+  assert.deepEqual(panel.errors, [])
+  assert.deepEqual(panel.warnings, [])
+  assert.deepEqual(panel.refusals, [])
+})
+
+test('clicking sidebar card titles expands details, clicking long option links submits, Wake works, and Open Chat errors surface loudly', async () => {
+  const longOption =
+    'Ship staged rollout across primary clusters first and monitor error budgets for 30 minutes before expanding'
+  const base = makeSampleBoard()
+  const board: BoardState = {
+    ...base,
+    items: [
+      {
+        ...base.items[0],
+        description: 'Detailed deployment verification notes.',
+        question: {
+          ...base.items[0].question!,
+          decisions: [
+            {
+              prompt: 'How should we roll out?',
+              options: [{ label: longOption, recommended: true }]
+            }
+          ]
+        }
+      },
+      ...base.items.slice(1)
+    ]
+  }
+
+  const calls: Array<{ name: string; input: unknown }> = []
+  const host = mockHost({
+    requests: {
+      'fleet.getBoardState': () => board,
+      'fleet.answerNeedsYou': (input) => {
+        calls.push({ name: 'fleet.answerNeedsYou', input })
+        return {
+          ok: true,
+          mode: 'handoff',
+          message: 'Sent your answer to Atlas for item #117.',
+          board
+        }
+      },
+      'fleet.moveItem': (input) => {
+        calls.push({ name: 'fleet.moveItem', input })
+        return {
+          ok: true,
+          mode: 'handoff',
+          message: 'Sent transition (in-progress) to Nova for item #50.',
+          board
+        }
+      },
+      'fleet.openBotChat': (input) => {
+        calls.push({ name: 'fleet.openBotChat', input })
+        return { opened: false, error: 'Bot chat window not reachable' }
+      }
+    }
+  })
+
+  panel = await mount(panelModule, { host })
+
+  // 1. Clicking Needs you card title Link expands inline details (description + done means)
+  assert.equal(panel.find({ text: 'Detailed deployment verification notes.' }), null)
+  await panel.press({ role: 'link', text: 'Choose deploy window' })
+  assert.ok(panel.find({ text: 'Detailed deployment verification notes.' }))
+  assert.ok(panel.find({ text: 'Owner picks deploy window' }))
+
+  // Clicking Hide collapses it back
+  await panel.press({ role: 'button', text: 'Hide' })
+  assert.equal(panel.find({ text: 'Detailed deployment verification notes.' }), null)
+
+  // 2. Clicking the long option text Link itself submits answerNeedsYou
+  await panel.press({ role: 'link', text: longOption })
+  const ansCall = calls.find((c) => c.name === 'fleet.answerNeedsYou')
+  assert.ok(ansCall)
+  assert.equal((ansCall.input as { answer: string }).answer, longOption)
+
+  // 3. Clicking compact Active card title Link expands its subtasks & details
+  await panel.press({ role: 'link', text: 'Build Fleet Kanban' })
+  assert.ok(panel.find({ text: 'All checks pass' }))
+  assert.ok(panel.find({ text: '✓ Worker' }))
+
+  // 4. Waiting tab Wake button triggers fleet.moveItem with wake: true
+  await panel.select({ label: 'Fleet status' }, 'waiting')
+  await panel.press({ role: 'button', text: 'Wake' })
+  const wakeCall = calls.find((c) => c.name === 'fleet.moveItem')
+  assert.ok(wakeCall)
+  assert.equal((wakeCall.input as { toStatus: string; wake: boolean }).toStatus, 'in-progress')
+  assert.equal((wakeCall.input as { wake: boolean }).wake, true)
+
+  // 5. Open Chat error surfaces visibly both in top callout and inline on the card
+  const chatButtons = panel.findAll({ role: 'button', text: 'Chat' })
+  assert.ok(chatButtons.length >= 1)
+  await panel.press(chatButtons[0])
+  assert.ok(panel.find({ text: 'Bot chat window not reachable' }))
 
   assert.deepEqual(panel.errors, [])
   assert.deepEqual(panel.warnings, [])

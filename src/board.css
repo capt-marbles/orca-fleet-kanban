@@ -457,15 +457,29 @@ select {
 }
 
 .notice-bar.is-error {
-  background: rgba(244, 63, 94, 0.12);
-  border-color: rgba(244, 63, 94, 0.4);
+  background: rgba(244, 63, 94, 0.14);
+  border-color: rgba(244, 63, 94, 0.5);
   color: var(--danger);
+  font-weight: 600;
+}
+
+.notice-bar.is-warning {
+  background: var(--needs-bg);
+  border-color: var(--needs-border);
+  color: var(--needs-accent);
+  font-weight: 600;
 }
 
 .notice-bar.is-ok {
   background: var(--progress-bg);
   border-color: var(--progress-border);
   color: var(--progress-accent);
+  font-weight: 600;
+}
+
+.btn-xs {
+  padding: 2px 7px;
+  font-size: 10.5px;
 }
 
 /* Main Workspace Area */
@@ -608,12 +622,17 @@ select {
   border-left: 3px solid var(--border-strong);
   border-radius: var(--radius);
   background: var(--surface-elevated);
-  cursor: grab;
-  transition: border-color 0.12s ease, transform 0.1s ease, opacity 0.12s ease;
+  cursor: pointer;
+  transition: border-color 0.12s ease, box-shadow 0.12s ease, transform 0.1s ease, opacity 0.12s ease;
 }
 
 .card:hover {
   border-color: var(--border-strong);
+}
+
+.card.is-expanded {
+  border-color: var(--ring);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ring) 30%, transparent);
 }
 
 .card.is-dragging {
@@ -715,6 +734,87 @@ select {
   text-align: left;
   overflow-wrap: anywhere;
   word-break: break-word;
+  cursor: pointer;
+}
+
+.card:hover .card-title,
+.list-row:hover .card-title {
+  color: var(--ring);
+}
+
+.option-btn.is-busy {
+  border-color: var(--ring);
+  background: var(--accent-bg);
+}
+
+.card-feedback {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-quiet);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.card-feedback-text {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+
+.card-feedback-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.card-feedback.is-info {
+  border-color: var(--waiting-border);
+  background: var(--waiting-bg);
+  color: var(--waiting-accent);
+}
+
+.card-feedback.is-ok {
+  border-color: var(--progress-border);
+  background: var(--progress-bg);
+  color: var(--progress-accent);
+}
+
+.card-feedback.is-warning {
+  border-color: var(--needs-border);
+  background: var(--needs-bg);
+  color: var(--needs-accent);
+  font-weight: 600;
+}
+
+.card-feedback.is-error {
+  border-color: rgba(244, 63, 94, 0.5);
+  background: rgba(244, 63, 94, 0.14);
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.detail-meta-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--fg-muted);
+}
+
+.detail-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 4px;
 }
 
 .worker-badge {
@@ -1155,6 +1255,16 @@ select {
   gap: 8px;
   padding: 10px 12px;
   border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.list-row:hover {
+  background: color-mix(in srgb, var(--accent-bg) 45%, transparent);
+}
+
+.list-row.is-expanded {
+  background: color-mix(in srgb, var(--accent-bg) 60%, transparent);
 }
 
 .list-row:last-child {

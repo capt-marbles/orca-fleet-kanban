@@ -25,9 +25,15 @@ interface ModalState {
 }
 
 interface NoticeState {
-  tone: 'ok' | 'error'
+  tone: 'ok' | 'warning' | 'error'
   text: string
-  openChat?: { botName: string; chatId: string | null }
+  openChat?: { botName: string; botId?: string | null; chatId: string | null }
+}
+
+interface CardNoticeState {
+  tone: 'info' | 'ok' | 'warning' | 'error'
+  text: string
+  openChat?: { botName: string; botId?: string | null; chatId: string | null }
 }
 
 interface UiState {
@@ -36,10 +42,12 @@ interface UiState {
   loading: boolean
   refreshing: boolean
   busyItemUids: Set<string>
+  busyActionByUid: Record<string, string>
   expandedDetails: Set<string>
   expandedSubtasks: Set<string>
   customReplies: Record<string, string>
   subtaskDrafts: Record<string, string>
+  cardNotices: Record<string, CardNoticeState>
   notice: NoticeState | null
   modal: ModalState | null
   dragItemUid: string | null
@@ -59,10 +67,12 @@ const state: UiState = {
   loading: true,
   refreshing: false,
   busyItemUids: new Set(),
+  busyActionByUid: {},
   expandedDetails: new Set(),
   expandedSubtasks: new Set(),
   customReplies: {},
   subtaskDrafts: {},
+  cardNotices: {},
   notice: null,
   modal: null,
   dragItemUid: null
@@ -71,6 +81,7 @@ const state: UiState = {
 let docSession: EditorSession<BoardFileDoc> | null = null
 let noticeTimer: ReturnType<typeof setTimeout> | null = null
 let lastRenderedHtml: string | null = null
+let wiredRoot: HTMLElement | null = null
 
 function escapeHtml(text: string): string {
   return text
@@ -104,9 +115,9 @@ function formatFutureWake(ts: number | null | undefined): string {
 }
 
 function setNotice(
-  tone: 'ok' | 'error',
+  tone: 'ok' | 'warning' | 'error',
   text: string,
-  openChat?: { botName: string; chatId: string | null }
+  openChat?: { botName: string; botId?: string | null; chatId: string | null }
 ): void {
   state.notice = openChat ? { tone, text, openChat } : { tone, text }
   if (noticeTimer) clearTimeout(noticeTimer)
@@ -115,9 +126,26 @@ function setNotice(
       state.notice = null
       render()
     },
-    openChat ? 10_000 : 5000
+    openChat || tone !== 'ok' ? 12_000 : 5000
   )
   render()
+}
+
+function setCardNotice(
+  uid: string,
+  tone: CardNoticeState['tone'],
+  text: string,
+  openChat?: { botName: string; botId?: string | null; chatId: string | null }
+): void {
+  state.cardNotices[uid] = openChat ? { tone, text, openChat } : { tone, text }
+  render()
+}
+
+function clearCardNotice(uid: string): void {
+  if (uid in state.cardNotices) {
+    delete state.cardNotices[uid]
+    render()
+  }
 }
 
 function updateDoc(patch: Partial<BoardFileDoc>): void {
@@ -153,6 +181,8 @@ async function triggerBackgroundRefresh(surfaceErrors = true): Promise<void> {
 async function runPlanned(item: KanbanItem): Promise<void> {
   if (state.busyItemUids.has(item.uid)) return
   state.busyItemUids.add(item.uid)
+  state.busyActionByUid[item.uid] = 'run'
+  state.cardNotices[item.uid] = { tone: 'info', text: `Starting #${item.number} with ${item.botName}…` }
   render()
   try {
     const res = await orca.plugin.request('fleet.runPlannedItem', {
@@ -165,28 +195,51 @@ async function runPlanned(item: KanbanItem): Promise<void> {
     })
     if (res.board) state.board = res.board
     if (!res.ok) {
-      setNotice(
-        'error',
-        res.message,
-        res.requiresChat
-          ? { botName: res.botName ?? item.botName, chatId: res.chatId ?? item.chatId }
-          : undefined
-      )
+      const chatTarget = res.requiresChat
+        ? {
+            botName: res.botName ?? item.botName,
+            botId: item.botId,
+            chatId: res.chatId ?? item.chatId
+          }
+        : undefined
+      const tone = res.requiresChat ? 'warning' : 'error'
+      state.cardNotices[item.uid] = chatTarget
+        ? { tone, text: res.message, openChat: chatTarget }
+        : { tone, text: res.message }
+      setNotice(tone, res.message, chatTarget)
       return
     }
+    state.cardNotices[item.uid] = { tone: 'ok', text: res.message }
     setNotice('ok', res.message)
   } catch (err) {
-    setNotice('error', err instanceof Error ? err.message : 'Failed to run item')
+    const msg = err instanceof Error ? err.message : 'Failed to run item'
+    state.cardNotices[item.uid] = { tone: 'error', text: msg }
+    setNotice('error', msg)
   } finally {
     state.busyItemUids.delete(item.uid)
+    delete state.busyActionByUid[item.uid]
     render()
   }
 }
 
-async function answerNeedsYou(item: KanbanItem, answer: string, prompt?: string): Promise<void> {
+async function answerNeedsYou(
+  item: KanbanItem,
+  answer: string,
+  prompt?: string,
+  actionKey = 'reply'
+): Promise<void> {
   const trimmed = answer.trim()
-  if (!trimmed || state.busyItemUids.has(item.uid)) return
+  if (!trimmed) {
+    setCardNotice(item.uid, 'warning', 'Type a custom reply first or click one of the options above.')
+    return
+  }
+  if (state.busyItemUids.has(item.uid)) return
   state.busyItemUids.add(item.uid)
+  state.busyActionByUid[item.uid] = actionKey
+  state.cardNotices[item.uid] = {
+    tone: 'info',
+    text: `Sending "${trimmed}" to ${item.botName}…`
+  }
   render()
   try {
     const res = await orca.plugin.request('fleet.answerNeedsYou', {
@@ -200,21 +253,30 @@ async function answerNeedsYou(item: KanbanItem, answer: string, prompt?: string)
     })
     if (res.board) state.board = res.board
     if (!res.ok) {
-      setNotice(
-        'error',
-        res.message,
-        res.requiresChat
-          ? { botName: res.botName ?? item.botName, chatId: res.chatId ?? item.chatId }
-          : undefined
-      )
+      const chatTarget = res.requiresChat
+        ? {
+            botName: res.botName ?? item.botName,
+            botId: item.botId,
+            chatId: res.chatId ?? item.chatId
+          }
+        : undefined
+      const tone = res.requiresChat ? 'warning' : 'error'
+      state.cardNotices[item.uid] = chatTarget
+        ? { tone, text: res.message, openChat: chatTarget }
+        : { tone, text: res.message }
+      setNotice(tone, res.message, chatTarget)
       return
     }
     delete state.customReplies[item.uid]
+    state.cardNotices[item.uid] = { tone: 'ok', text: res.message }
     setNotice('ok', res.message)
   } catch (err) {
-    setNotice('error', err instanceof Error ? err.message : 'Failed to send answer')
+    const msg = err instanceof Error ? err.message : 'Failed to send answer'
+    state.cardNotices[item.uid] = { tone: 'error', text: msg }
+    setNotice('error', msg)
   } finally {
     state.busyItemUids.delete(item.uid)
+    delete state.busyActionByUid[item.uid]
     render()
   }
 }
@@ -240,6 +302,13 @@ async function moveItemToStatus(
   }
 
   state.busyItemUids.add(item.uid)
+  state.busyActionByUid[item.uid] = opts.wake ? 'wake' : `move:${toCli}`
+  state.cardNotices[item.uid] = {
+    tone: 'info',
+    text: opts.wake
+      ? `Waking ${item.botName} on #${item.number}…`
+      : `Moving #${item.number} to ${toCli}…`
+  }
   render()
   try {
     const res = await orca.plugin.request('fleet.moveItem', {
@@ -254,6 +323,7 @@ async function moveItemToStatus(
       wake: opts.wake
     })
     if (!res.ok && res.requiresForce) {
+      delete state.cardNotices[item.uid]
       state.modal = {
         kind: 'force-done',
         item,
@@ -265,20 +335,29 @@ async function moveItemToStatus(
     if (res.board) state.board = res.board
     state.modal = null
     if (!res.ok) {
-      setNotice(
-        'error',
-        res.message,
-        res.requiresChat
-          ? { botName: res.botName ?? item.botName, chatId: res.chatId ?? item.chatId }
-          : undefined
-      )
+      const chatTarget = res.requiresChat
+        ? {
+            botName: res.botName ?? item.botName,
+            botId: item.botId,
+            chatId: res.chatId ?? item.chatId
+          }
+        : undefined
+      const tone = res.requiresChat ? 'warning' : 'error'
+      state.cardNotices[item.uid] = chatTarget
+        ? { tone, text: res.message, openChat: chatTarget }
+        : { tone, text: res.message }
+      setNotice(tone, res.message, chatTarget)
       return
     }
+    state.cardNotices[item.uid] = { tone: 'ok', text: res.message }
     setNotice('ok', res.message)
   } catch (err) {
-    setNotice('error', err instanceof Error ? err.message : 'Failed to move item')
+    const msg = err instanceof Error ? err.message : 'Failed to move item'
+    state.cardNotices[item.uid] = { tone: 'error', text: msg }
+    setNotice('error', msg)
   } finally {
     state.busyItemUids.delete(item.uid)
+    delete state.busyActionByUid[item.uid]
     render()
   }
 }
@@ -316,17 +395,42 @@ async function deleteSubtask(uid: string, subtaskId: string): Promise<void> {
   }
 }
 
-async function openBotChat(target: { botName: string; chatId?: string | null }): Promise<void> {
+async function openBotChat(
+  target: { botName: string; botId?: string | null; chatId?: string | null },
+  sourceUid?: string
+): Promise<void> {
+  if (sourceUid) {
+    state.busyActionByUid[sourceUid] = 'chat'
+    state.cardNotices[sourceUid] = {
+      tone: 'info',
+      text: `Opening ${target.botName} Chat…`
+    }
+    render()
+  }
   try {
     const res = await orca.plugin.request('fleet.openBotChat', {
       botName: target.botName,
+      botId: target.botId ?? null,
       chatId: target.chatId ?? null
     })
-    if (!res.opened && res.error) {
-      setNotice('error', res.error)
+    if (!res.opened) {
+      const msg = res.error ?? `Could not open chat for ${target.botName}`
+      if (sourceUid) state.cardNotices[sourceUid] = { tone: 'error', text: msg }
+      setNotice('error', msg)
+      return
     }
+    const okMsg = `Opened ${target.botName} Chat.`
+    if (sourceUid) state.cardNotices[sourceUid] = { tone: 'ok', text: okMsg }
+    setNotice('ok', okMsg)
   } catch (err) {
-    setNotice('error', err instanceof Error ? err.message : 'Could not open bot chat')
+    const msg = err instanceof Error ? err.message : 'Could not open bot chat'
+    if (sourceUid) state.cardNotices[sourceUid] = { tone: 'error', text: msg }
+    setNotice('error', msg)
+  } finally {
+    if (sourceUid) {
+      delete state.busyActionByUid[sourceUid]
+      render()
+    }
   }
 }
 
@@ -369,8 +473,27 @@ function renderSubtasksSection(item: KanbanItem): string {
   `
 }
 
+function renderCardFeedback(item: KanbanItem): string {
+  const feedback = state.cardNotices[item.uid]
+  if (!feedback) return ''
+  return `
+    <div class="card-feedback is-${feedback.tone}" role="status">
+      <div class="card-feedback-text">${escapeHtml(feedback.text)}</div>
+      <div class="card-feedback-actions">
+        ${
+          feedback.openChat
+            ? `<button type="button" class="btn btn-xs" data-action="notice-open-chat" data-bot="${escapeHtml(feedback.openChat.botName)}" data-bot-id="${escapeHtml(feedback.openChat.botId ?? '')}" data-chat-id="${escapeHtml(feedback.openChat.chatId ?? '')}" data-source-uid="${escapeHtml(item.uid)}">Open Chat ↗</button>`
+            : ''
+        }
+        <button type="button" class="btn-ghost" data-action="dismiss-card-notice" data-uid="${escapeHtml(item.uid)}" title="Dismiss">×</button>
+      </div>
+    </div>
+  `
+}
+
 function renderDetailsSection(item: KanbanItem): string {
   if (!state.expandedDetails.has(item.uid)) return ''
+  const busy = state.busyItemUids.has(item.uid)
   const externalLinks = item.links.filter((l) => Boolean(l.url))
   const linksHtml =
     externalLinks.length > 0
@@ -390,8 +513,17 @@ function renderDetailsSection(item: KanbanItem): string {
         </div>`
       : ''
 
+  const statusLabel = COLUMNS.find((c) => c.status === item.status)?.label ?? item.status
+
   return `
-    <div class="details-drawer">
+    <div class="details-drawer" data-details-for="${escapeHtml(item.uid)}">
+      <div class="detail-meta-strip">
+        <span>Status: <strong>${escapeHtml(statusLabel)}</strong></span>
+        <span>·</span>
+        <span>Bot: <strong>${escapeHtml(item.botName)}</strong> (${escapeHtml(item.botAgent)})</span>
+        <span>·</span>
+        <span>v${item.version}</span>
+      </div>
       ${
         item.doneMeans
           ? `<div>
@@ -409,6 +541,14 @@ function renderDetailsSection(item: KanbanItem): string {
           : ''
       }
       ${
+        item.waitingNote && item.status !== 'waiting'
+          ? `<div>
+              <div class="detail-block-label">Waiting note</div>
+              <div class="detail-text">${escapeHtml(item.waitingNote)}</div>
+            </div>`
+          : ''
+      }
+      ${
         item.closeNote
           ? `<div>
               <div class="detail-block-label">Close note</div>
@@ -419,9 +559,19 @@ function renderDetailsSection(item: KanbanItem): string {
       ${linksHtml}
       ${
         !item.doneMeans && !item.description && !item.closeNote && externalLinks.length === 0
-          ? '<div class="age-tag">No extra details recorded.</div>'
+          ? '<div class="age-tag">No extra description recorded — open bot chat to inspect the full thread.</div>'
           : ''
       }
+      <div class="detail-actions">
+        <button type="button" class="btn btn-xs" data-action="open-chat" data-uid="${escapeHtml(item.uid)}">Open ${escapeHtml(item.botName)} Chat ↗</button>
+        ${
+          item.status === 'planned'
+            ? `<button type="button" class="btn btn-run" data-action="run-planned" data-uid="${escapeHtml(item.uid)}" ${busy ? 'disabled' : ''}>▷ Run</button>`
+            : item.status === 'waiting'
+              ? `<button type="button" class="btn btn-run" data-action="wake-item" data-uid="${escapeHtml(item.uid)}" ${busy ? 'disabled' : ''}>▷ Wake</button>`
+              : ''
+        }
+      </div>
     </div>
   `
 }
@@ -431,22 +581,27 @@ function renderQuestionBox(item: KanbanItem, busy: boolean): string {
   const q = item.question
   const draft = state.customReplies[item.uid] ?? ''
   const primaryPrompt = q?.decisions[0]?.prompt ?? ''
+  const busyKey = state.busyActionByUid[item.uid] ?? ''
 
   const decisionsHtml =
     q && q.decisions.length > 0
       ? q.decisions
           .map(
-            (d) => `
+            (d, dIdx) => `
           <div class="question-prompt">${escapeHtml(d.prompt)}</div>
           <div class="option-list">
             ${d.options
-              .map(
-                (opt) => `
+              .map((opt, oIdx) => {
+                const optKey = `reply:${dIdx}:${oIdx}`
+                const isThisBusy = busy && busyKey === optKey
+                return `
               <button
                 type="button"
-                class="option-btn ${opt.recommended ? 'is-recommended' : ''}"
+                class="option-btn ${opt.recommended ? 'is-recommended' : ''} ${isThisBusy ? 'is-busy' : ''}"
                 data-action="quick-reply"
                 data-uid="${escapeHtml(item.uid)}"
+                data-decision-idx="${dIdx}"
+                data-option-idx="${oIdx}"
                 data-answer="${escapeHtml(opt.label)}"
                 data-prompt="${escapeHtml(d.prompt)}"
                 ${busy ? 'disabled' : ''}
@@ -455,9 +610,15 @@ function renderQuestionBox(item: KanbanItem, busy: boolean): string {
                   ${escapeHtml(opt.label)}
                   ${opt.detail ? `<span class="option-detail">${escapeHtml(opt.detail)}</span>` : ''}
                 </span>
-                ${opt.recommended ? '<span class="rec-pill">Rec</span>' : ''}
+                ${
+                  isThisBusy
+                    ? '<span class="rec-pill">Sending…</span>'
+                    : opt.recommended
+                      ? '<span class="rec-pill">Rec</span>'
+                      : ''
+                }
               </button>`
-              )
+              })
               .join('')}
           </div>`
           )
@@ -478,7 +639,7 @@ function renderQuestionBox(item: KanbanItem, busy: boolean): string {
           placeholder="Custom reply…"
           ${busy ? 'disabled' : ''}
         />
-        <button type="submit" class="btn btn-primary" ${busy ? 'disabled' : ''}>Send</button>
+        <button type="submit" class="btn btn-primary" ${busy ? 'disabled' : ''}>${busy && busyKey === 'custom-reply' ? 'Sending…' : 'Send'}</button>
       </form>
     </div>
   `
@@ -486,6 +647,7 @@ function renderQuestionBox(item: KanbanItem, busy: boolean): string {
 
 function renderKanbanCard(item: KanbanItem): string {
   const busy = state.busyItemUids.has(item.uid)
+  const busyKey = state.busyActionByUid[item.uid] ?? ''
   const subtasksExpanded = state.expandedSubtasks.has(item.uid)
   const detailsExpanded = state.expandedDetails.has(item.uid)
   const subtaskBtnLabel =
@@ -518,7 +680,7 @@ function renderKanbanCard(item: KanbanItem): string {
 
   return `
     <article
-      class="card status-${item.status} ${state.dragItemUid === item.uid ? 'is-dragging' : ''}"
+      class="card status-${item.status} ${state.dragItemUid === item.uid ? 'is-dragging' : ''} ${detailsExpanded ? 'is-expanded' : ''}"
       draggable="true"
       data-card-uid="${escapeHtml(item.uid)}"
     >
@@ -533,12 +695,13 @@ function renderKanbanCard(item: KanbanItem): string {
         <span class="age-tag">${escapeHtml(formatRelativeAge(item.lastActivityAt))}</span>
       </div>
 
-      <h3 class="card-title">${escapeHtml(item.title)}</h3>
+      <h3 class="card-title" title="Click card to toggle details">${escapeHtml(item.title)}</h3>
 
       ${workersHtml}
       ${pendingHtml}
       ${renderQuestionBox(item, busy)}
       ${waitingHtml}
+      ${renderCardFeedback(item)}
       ${renderSubtasksSection(item)}
       ${renderDetailsSection(item)}
 
@@ -548,16 +711,18 @@ function renderKanbanCard(item: KanbanItem): string {
             ${subtasksExpanded ? '▾' : '▸'} ${subtaskBtnLabel}
           </button>
           <button type="button" class="btn-ghost" data-action="toggle-details" data-uid="${escapeHtml(item.uid)}">
-            ${detailsExpanded ? 'Hide' : 'Details'}
+            ${detailsExpanded ? '▾ Hide' : '▸ Details'}
           </button>
         </div>
         <div class="card-footer-right">
           ${
             item.status === 'planned'
-              ? `<button type="button" class="btn btn-run" data-action="run-planned" data-uid="${escapeHtml(item.uid)}" ${busy ? 'disabled' : ''}>▷ Run</button>`
-              : ''
+              ? `<button type="button" class="btn btn-run" data-action="run-planned" data-uid="${escapeHtml(item.uid)}" ${busy ? 'disabled' : ''}>${busy && busyKey === 'run' ? 'Running…' : '▷ Run'}</button>`
+              : item.status === 'waiting'
+                ? `<button type="button" class="btn btn-run" data-action="wake-item" data-uid="${escapeHtml(item.uid)}" ${busy ? 'disabled' : ''}>${busy && busyKey === 'wake' ? 'Waking…' : '▷ Wake'}</button>`
+                : ''
           }
-          <button type="button" class="btn-ghost" data-action="open-chat" data-uid="${escapeHtml(item.uid)}" title="Open bot chat in Orca">Chat ↗</button>
+          <button type="button" class="btn-ghost" data-action="open-chat" data-uid="${escapeHtml(item.uid)}" title="Open bot chat in Orca">${busyKey === 'chat' ? 'Opening…' : 'Chat ↗'}</button>
         </div>
       </div>
     </article>
@@ -624,13 +789,14 @@ function renderBoardView(items: KanbanItem[], pendingCreations: PendingCreatedIt
 
 function renderListRow(item: KanbanItem): string {
   const busy = state.busyItemUids.has(item.uid)
+  const busyKey = state.busyActionByUid[item.uid] ?? ''
   const subtasksExpanded = state.expandedSubtasks.has(item.uid)
   const detailsExpanded = state.expandedDetails.has(item.uid)
   const { done, total } = item.subtaskProgress
   const pct = total > 0 ? Math.round((done / total) * 100) : 0
 
   return `
-    <div class="list-row">
+    <div class="list-row ${detailsExpanded ? 'is-expanded' : ''}" data-card-uid="${escapeHtml(item.uid)}">
       <div class="list-row-main">
         <div class="list-row-left">
           <span class="item-num">#${item.number}</span>
@@ -658,8 +824,10 @@ function renderListRow(item: KanbanItem): string {
           }
           ${
             item.status === 'planned'
-              ? `<button type="button" class="btn btn-run" data-action="run-planned" data-uid="${escapeHtml(item.uid)}" ${busy ? 'disabled' : ''}>▷ Run</button>`
-              : ''
+              ? `<button type="button" class="btn btn-run" data-action="run-planned" data-uid="${escapeHtml(item.uid)}" ${busy ? 'disabled' : ''}>${busy && busyKey === 'run' ? 'Running…' : '▷ Run'}</button>`
+              : item.status === 'waiting'
+                ? `<button type="button" class="btn btn-run" data-action="wake-item" data-uid="${escapeHtml(item.uid)}" ${busy ? 'disabled' : ''}>${busy && busyKey === 'wake' ? 'Waking…' : '▷ Wake'}</button>`
+                : ''
           }
           <select class="status-select" data-action="status-select" data-uid="${escapeHtml(item.uid)}" ${busy ? 'disabled' : ''}>
             ${COLUMNS.map(
@@ -671,9 +839,9 @@ function renderListRow(item: KanbanItem): string {
             ${subtasksExpanded ? '▾' : '▸'} Subtasks
           </button>
           <button type="button" class="btn-ghost" data-action="toggle-details" data-uid="${escapeHtml(item.uid)}">
-            ${detailsExpanded ? 'Hide' : 'Details'}
+            ${detailsExpanded ? '▾ Hide' : '▸ Details'}
           </button>
-          <button type="button" class="btn-ghost" data-action="open-chat" data-uid="${escapeHtml(item.uid)}">Chat ↗</button>
+          <button type="button" class="btn-ghost" data-action="open-chat" data-uid="${escapeHtml(item.uid)}">${busyKey === 'chat' ? 'Opening…' : 'Chat ↗'}</button>
         </div>
       </div>
       ${
@@ -681,6 +849,7 @@ function renderListRow(item: KanbanItem): string {
           ? `<div class="waiting-box">${escapeHtml(item.waitingNote)}</div>`
           : ''
       }
+      ${renderCardFeedback(item)}
       ${subtasksExpanded ? renderSubtasksSection(item) : ''}
       ${detailsExpanded ? renderDetailsSection(item) : ''}
     </div>
@@ -981,12 +1150,12 @@ function render(): void {
 
     ${
       state.notice
-        ? `<div class="notice-bar is-${state.notice.tone}">
+        ? `<div class="notice-bar is-${state.notice.tone}" role="status">
             <span>${escapeHtml(state.notice.text)}</span>
             <div class="notice-actions">
               ${
                 state.notice.openChat
-                  ? `<button type="button" class="btn" data-action="notice-open-chat" data-bot="${escapeHtml(state.notice.openChat.botName)}" data-chat-id="${escapeHtml(state.notice.openChat.chatId ?? '')}">Open Chat ↗</button>`
+                  ? `<button type="button" class="btn" data-action="notice-open-chat" data-bot="${escapeHtml(state.notice.openChat.botName)}" data-bot-id="${escapeHtml(state.notice.openChat.botId ?? '')}" data-chat-id="${escapeHtml(state.notice.openChat.chatId ?? '')}">Open Chat ↗</button>`
                   : ''
               }
               <button type="button" class="btn-ghost" data-action="dismiss-notice">×</button>
@@ -1030,16 +1199,49 @@ function render(): void {
   lastRenderedHtml = result.html
 }
 
+function resolveEventElement(eventTarget: EventTarget | null): HTMLElement | null {
+  if (!eventTarget) return null
+  if (typeof (eventTarget as HTMLElement).closest === 'function') {
+    return eventTarget as HTMLElement
+  }
+  const parent = (eventTarget as { parentElement?: HTMLElement | null }).parentElement
+  return parent && typeof parent.closest === 'function' ? parent : null
+}
+
+function toggleCardDetails(uid: string): void {
+  if (!uid) return
+  if (state.expandedDetails.has(uid)) state.expandedDetails.delete(uid)
+  else state.expandedDetails.add(uid)
+  render()
+}
+
 function wireEvents(): void {
   const root = document.getElementById('app')
-  if (!root) return
+  if (!root || wiredRoot === root) return
+  wiredRoot = root
 
   let lastSubmitMode: 'planned' | 'run' = 'planned'
 
   root.addEventListener('click', (event) => {
-    const target = event.target as HTMLElement | null
-    const btn = target?.closest<HTMLElement>('[data-action], [data-submit-mode]')
-    if (!btn) return
+    const target = resolveEventElement(event.target)
+    if (!target) return
+    const btn = target.closest<HTMLElement>('[data-action], [data-submit-mode]')
+    if (!btn) {
+      // Clicking anywhere on a card body/title/header (outside interactive form controls)
+      // immediately expands/collapses its detail inspector drawer.
+      if (target.closest('button, a, input, textarea, select, label, form')) return
+      const selectedText =
+        typeof window !== 'undefined' && typeof window.getSelection === 'function'
+          ? (window.getSelection()?.toString() ?? '').trim()
+          : ''
+      if (selectedText.length > 0) return
+      const card = target.closest<HTMLElement>('[data-card-uid]')
+      const uid = card?.dataset.cardUid ?? ''
+      if (uid && getItemByUid(uid)) {
+        toggleCardDetails(uid)
+      }
+      return
+    }
 
     if (btn.dataset.submitMode === 'planned' || btn.dataset.submitMode === 'run') {
       lastSubmitMode = btn.dataset.submitMode
@@ -1086,16 +1288,36 @@ function wireEvents(): void {
         render()
         break
       }
+      case 'dismiss-card-notice': {
+        const uid = btn.dataset.uid ?? ''
+        if (uid) clearCardNotice(uid)
+        break
+      }
       case 'run-planned': {
         const item = getItemByUid(btn.dataset.uid ?? '')
         if (item) void runPlanned(item)
         break
       }
+      case 'wake-item': {
+        const item = getItemByUid(btn.dataset.uid ?? '')
+        if (item) void moveItemToStatus(item, 'in-progress', { wake: true })
+        break
+      }
       case 'quick-reply': {
         const item = getItemByUid(btn.dataset.uid ?? '')
-        const answer = btn.dataset.answer ?? ''
-        const prompt = btn.dataset.prompt ?? ''
-        if (item && answer) void answerNeedsYou(item, answer, prompt)
+        const dIdx = Number(btn.dataset.decisionIdx)
+        const oIdx = Number(btn.dataset.optionIdx)
+        const matchedDecision =
+          Number.isInteger(dIdx) && dIdx >= 0 ? item?.question?.decisions[dIdx] : undefined
+        const matchedOption =
+          Number.isInteger(oIdx) && oIdx >= 0 ? matchedDecision?.options[oIdx] : undefined
+        const answer = matchedOption?.label ?? btn.dataset.answer ?? ''
+        const prompt = matchedDecision?.prompt ?? btn.dataset.prompt ?? ''
+        const actionKey =
+          Number.isInteger(dIdx) && Number.isInteger(oIdx)
+            ? `reply:${dIdx}:${oIdx}`
+            : 'reply'
+        if (item && answer) void answerNeedsYou(item, answer, prompt, actionKey)
         break
       }
       case 'toggle-subtasks-drawer': {
@@ -1106,10 +1328,7 @@ function wireEvents(): void {
         break
       }
       case 'toggle-details': {
-        const uid = btn.dataset.uid ?? ''
-        if (state.expandedDetails.has(uid)) state.expandedDetails.delete(uid)
-        else state.expandedDetails.add(uid)
-        render()
+        toggleCardDetails(btn.dataset.uid ?? '')
         break
       }
       case 'delete-subtask': {
@@ -1120,19 +1339,23 @@ function wireEvents(): void {
       }
       case 'open-chat': {
         const item = getItemByUid(btn.dataset.uid ?? '')
-        if (item) void openBotChat(item)
+        if (item) void openBotChat(item, item.uid)
         break
       }
       case 'notice-open-chat': {
         const botName = btn.dataset.bot ?? ''
+        const botId = btn.dataset.botId || null
         const chatId = btn.dataset.chatId || null
-        if (botName) void openBotChat({ botName, chatId })
+        const sourceUid = btn.dataset.sourceUid || undefined
+        if (botName) void openBotChat({ botName, botId, chatId }, sourceUid)
         break
       }
       case 'open-external': {
         const url = btn.dataset.url ?? ''
         if (url && orca.shell) {
-          void orca.shell.openExternal(url)
+          void orca.shell.openExternal(url).catch((err) => {
+            setNotice('error', err instanceof Error ? err.message : 'Could not open external URL')
+          })
         }
         break
       }
@@ -1178,29 +1401,43 @@ function wireEvents(): void {
     const form = event.target as HTMLFormElement | null
     if (!form) return
     const kind = form.dataset.form
-    const data = new FormData(form)
+    const readField = (name: string): string => {
+      if (typeof FormData === 'function') {
+        try {
+          const val = new FormData(form).get(name)
+          if (typeof val === 'string') return val
+        } catch {
+          // fallback for lightweight test DOMs
+        }
+      }
+      const el = form.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(
+        `[name="${name}"]`
+      )
+      return el?.value ?? ''
+    }
 
     if (kind === 'custom-reply') {
-      const item = getItemByUid(form.dataset.uid ?? '')
-      const answer = String(data.get('answer') ?? '')
-      if (item && answer.trim()) {
-        void answerNeedsYou(item, answer, form.dataset.prompt)
+      const uid = form.dataset.uid ?? ''
+      const item = getItemByUid(uid)
+      const answer = readField('answer') || state.customReplies[uid] || ''
+      if (item) {
+        void answerNeedsYou(item, answer, form.dataset.prompt, 'custom-reply')
       }
       return
     }
 
     if (kind === 'add-subtask') {
       const uid = form.dataset.uid ?? ''
-      const text = String(data.get('text') ?? '')
+      const text = readField('text') || state.subtaskDrafts[uid] || ''
       if (uid && text.trim()) void addSubtask(uid, text)
       return
     }
 
     if (kind === 'new-task') {
-      const botName = String(data.get('botName') ?? '').trim()
-      const title = String(data.get('title') ?? '').trim()
-      const doneMeans = String(data.get('doneMeans') ?? '').trim()
-      const description = String(data.get('description') ?? '').trim()
+      const botName = readField('botName').trim()
+      const title = readField('title').trim()
+      const doneMeans = readField('doneMeans').trim()
+      const description = readField('description').trim()
       const runImmediately = lastSubmitMode === 'run'
       lastSubmitMode = 'planned'
       if (!botName || !title) return
@@ -1218,7 +1455,7 @@ function wireEvents(): void {
           if (res.board) state.board = res.board
           if (!res.ok) {
             setNotice(
-              'error',
+              res.requiresChat ? 'warning' : 'error',
               res.message,
               res.requiresChat
                 ? { botName: res.botName ?? botName, chatId: res.chatId ?? null }
@@ -1236,7 +1473,7 @@ function wireEvents(): void {
 
     if (kind === 'waiting-note') {
       const item = getItemByUid(form.dataset.uid ?? '')
-      const note = String(data.get('note') ?? '').trim()
+      const note = readField('note').trim()
       if (item && note) {
         state.modal = null
         void moveItemToStatus(item, 'waiting', { note })
@@ -1246,7 +1483,7 @@ function wireEvents(): void {
 
     if (kind === 'force-done') {
       const item = getItemByUid(form.dataset.uid ?? '')
-      const reason = String(data.get('reason') ?? '').trim()
+      const reason = readField('reason').trim()
       if (item && reason) {
         state.modal = null
         void moveItemToStatus(item, 'done', { force: true, reason })
@@ -1370,4 +1607,35 @@ async function boot(): Promise<void> {
   }
 }
 
-void boot()
+export const __boardTestApi = {
+  state,
+  render,
+  wireEvents,
+  boot,
+  resetState(): void {
+    state.board = null
+    state.doc = { ...DEFAULT_BOARD_DOC, collapsedColumns: [] }
+    state.loading = false
+    state.refreshing = false
+    state.busyItemUids.clear()
+    state.busyActionByUid = {}
+    state.expandedDetails.clear()
+    state.expandedSubtasks.clear()
+    state.customReplies = {}
+    state.subtaskDrafts = {}
+    state.cardNotices = {}
+    state.notice = null
+    state.modal = null
+    state.dragItemUid = null
+    lastRenderedHtml = null
+    wiredRoot = null
+    if (noticeTimer) {
+      clearTimeout(noticeTimer)
+      noticeTimer = null
+    }
+  }
+}
+
+if (typeof document !== 'undefined' && document.getElementById('app')) {
+  void boot()
+}

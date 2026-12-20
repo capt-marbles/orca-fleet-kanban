@@ -1,4 +1,7 @@
 // Unit tests for Orca Fleet Kanban worker, CLI normalization, write actions, subtasks, and status bar.
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { assert, describe, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { formatStatusBarDisplay } from './fleet-model.ts'
@@ -9,7 +12,13 @@ import {
   type CliEnvelope,
   type OrcaCliRunner
 } from './orca-cli.ts'
-import { createFleetWorker, toStrictJsonValue } from './worker.ts'
+import {
+  createFleetWorker,
+  findBotHomeDir,
+  findBotWorkspaceId,
+  selectBotHomeChatId,
+  toStrictJsonValue
+} from './worker.ts'
 import * as mainWorker from './worker.ts'
 
 const NOW = 1_797_614_500_000
@@ -1076,8 +1085,21 @@ describe('Fleet worker integration', () => {
     assert.equal(ans.requiresChat, true)
     assert.equal(ans.botName, 'Atlas')
     assert.equal(ans.chatId, 'chat-a')
+    assert.equal(ans.chatOpened, true)
     assert.equal(ans.message.includes('ORCA_TERMINAL_HANDLE'), false)
     assert.ok(ans.message.includes('Open Chat'))
+
+    // Automatically focused the bot's chat via `bot chats open --focus`
+    assert.ok(
+      fake.calls.some(
+        (c) =>
+          c[0] === 'bot' &&
+          c[1] === 'chats' &&
+          c[2] === 'open' &&
+          c[3] === 'chat-a' &&
+          c.includes('--focus')
+      )
+    )
 
     // Never spoof --from on any orchestration call
     for (const call of fake.calls.filter((c) => c[0] === 'orchestration')) {
@@ -1086,6 +1108,159 @@ describe('Fleet worker integration', () => {
 
     assert.deepEqual(worker.refusals, [])
     await worker.deactivate()
+  })
+
+  test('openBotChat matches bot folder via bot.json/id, calls workspace.open before bot chats open --focus, and picks home:true chat', async () => {
+    const tempBotsRoot = await mkdtemp(join(tmpdir(), 'fleet-kanban-bots-'))
+    try {
+      const customDir = join(tempBotsRoot, 'alt-slug-dir')
+      await mkdir(customDir, { recursive: true })
+      await writeFile(
+        join(customDir, 'bot.json'),
+        JSON.stringify({ id: 'bot-atlas', name: 'Atlas', agent: 'antigravity' }),
+        'utf8'
+      )
+
+      const resolvedDir = await findBotHomeDir(tempBotsRoot, {
+        botName: 'Atlas',
+        botId: 'bot-atlas'
+      })
+      assert.equal(resolvedDir, customDir)
+
+      // selectBotHomeChatId prefers open `home: true` over closed or non-home chats
+      assert.equal(
+        selectBotHomeChatId([
+          { id: 'chat-task-1', title: 'Task run', home: false, closed: false },
+          { id: 'chat-home-real', title: 'Home', home: true, closed: false }
+        ]),
+        'chat-home-real'
+      )
+
+      // findBotWorkspaceId matches by exact path OR folder:<botId>
+      assert.equal(
+        findBotWorkspaceId(
+          [
+            {
+              id: 'folder:other',
+              kind: 'folder',
+              name: 'other',
+              path: '/tmp/other',
+              hostId: 'local'
+            },
+            {
+              id: 'folder:bot-atlas',
+              kind: 'folder',
+              name: 'alt-slug-dir',
+              path: customDir,
+              hostId: 'local'
+            }
+          ],
+          { botName: 'Atlas', botId: 'bot-atlas', botHomeDir: resolvedDir, botsRootDir: tempBotsRoot }
+        ),
+        'folder:bot-atlas'
+      )
+
+      const timeline: string[] = []
+      const cli: OrcaCliRunner = {
+        async runJson(args) {
+          if (args[0] === 'bot' && args[1] === 'chats' && args[2] === 'open') {
+            timeline.push(`cli:chats-open:${args[3]}`)
+            if (args[3] === 'chat-stale') {
+              return errEnv('not_found', 'Chat not found')
+            }
+            return okEnv({ opened: true })
+          }
+          if (args[0] === 'bot' && args[1] === 'chats') {
+            timeline.push('cli:chats-list')
+            return okEnv({
+              chats: [
+                { id: 'chat-bg', title: 'Background run', home: false, closed: false },
+                { id: 'chat-home-1', title: 'Home', home: true, closed: false }
+              ]
+            })
+          }
+          return makeFakeCli().cli.runJson(args)
+        }
+      }
+
+      const host = mockHost({
+        results: {
+          'statusBar.update': { ok: true },
+          'workspace.list': {
+            workspaces: [
+              {
+                id: 'folder:bot-atlas-ws',
+                kind: 'folder',
+                name: 'alt-slug-dir',
+                path: customDir,
+                branch: null,
+                hostId: 'local'
+              }
+            ],
+            truncated: false
+          },
+          'workspace.open': (params: { workspaceId: string }) => {
+            timeline.push(`host:workspace.open:${params.workspaceId}`)
+            return { opened: true }
+          }
+        }
+      })
+
+      let controller: ReturnType<typeof createFleetWorker> | undefined
+      const worker = await mountWorker(
+        {
+          default(orca: OrcaWorkerApi) {
+            controller = createFleetWorker(orca, {
+              cli,
+              botsRootDir: tempBotsRoot,
+              now: () => NOW,
+              enablePolling: false
+            })
+          },
+          deactivate() {
+            controller?.dispose()
+          }
+        },
+        { host }
+      )
+
+      // 1. Omitted chatId resolves home:true chat AND opens workspace BEFORE `bot chats open --focus`
+      const openRes = await worker.request('fleet.openBotChat', {
+        botName: 'Atlas',
+        botId: 'bot-atlas'
+      })
+      assertStrictJsonValue(openRes)
+      assert.equal(openRes.opened, true)
+      assert.equal(openRes.workspaceId, 'folder:bot-atlas-ws')
+      assert.equal(openRes.chatId, 'chat-home-1')
+      assert.deepEqual(timeline, [
+        'host:workspace.open:folder:bot-atlas-ws',
+        'cli:chats-list',
+        'cli:chats-open:chat-home-1'
+      ])
+
+      // 2. Stale chatId automatically falls back to Home Chat
+      timeline.length = 0
+      const retryRes = await worker.request('fleet.openBotChat', {
+        botName: 'Atlas',
+        botId: 'bot-atlas',
+        chatId: 'chat-stale'
+      })
+      assertStrictJsonValue(retryRes)
+      assert.equal(retryRes.opened, true)
+      assert.equal(retryRes.chatId, 'chat-home-1')
+      assert.deepEqual(timeline, [
+        'host:workspace.open:folder:bot-atlas-ws',
+        'cli:chats-open:chat-stale',
+        'cli:chats-list',
+        'cli:chats-open:chat-home-1'
+      ])
+
+      assert.deepEqual(worker.refusals, [])
+      await worker.deactivate()
+    } finally {
+      await rm(tempBotsRoot, { recursive: true, force: true })
+    }
   })
 
   test('serves warmed lastBoardState immediately on forceRefresh=false and pushes fleet.boardUpdated on fleet.refresh', async () => {

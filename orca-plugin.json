@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "fleet-kanban",
   "name": "Orca Fleet Kanban",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Live agent-execution Kanban board and sidebar triage across all Orca bots — Needs you quick replies, active workers, subtask checklists, and one-click Run/Wake.",
   "license": "MIT",
   "author": {

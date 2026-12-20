@@ -10,6 +10,7 @@ import {
   Heading,
   IconButton,
   Input,
+  Link,
   plugin,
   Progress,
   read,
@@ -39,15 +40,29 @@ export function isShortOptionLabel(label: string, recommended: boolean): boolean
   return formatShortOptionButtonLabel(label, recommended).length <= SHORT_OPTION_MAX_CHARS
 }
 
+interface NoticeTarget {
+  botName: string
+  botId?: string | null
+  chatId: string | null
+}
+
+interface CardFeedback {
+  tone: 'accent' | 'success' | 'warning' | 'danger'
+  text: string
+  openChat?: NoticeTarget
+}
+
 const boardAtom = atom<BoardState | null>(null)
 const loadingAtom = atom<boolean>(true)
 const errorAtom = atom<string | null>(null)
 const noticeAtom = atom<{
   tone: 'success' | 'warning' | 'danger'
   text: string
-  openChat?: { botName: string; chatId: string | null }
+  openChat?: NoticeTarget
 } | null>(null)
-const busyUidAtom = atom<string | null>(null)
+const busyUidsAtom = atom<Record<string, boolean>>({})
+const expandedUidsAtom = atom<Record<string, boolean>>({})
+const cardFeedbackAtom = atom<Record<string, CardFeedback>>({})
 
 const selectedBotAtom = atom('selectedBot', 'all', { persist: 'plugin' })
 const activeTabAtom = atom('activeTab', 'in_progress', { persist: 'plugin' })
@@ -94,10 +109,48 @@ async function openFullBoard(): Promise<void> {
   }
 }
 
+function setItemBusy(uid: string, busy: boolean): void {
+  update(busyUidsAtom, (prev) => {
+    const next = { ...prev }
+    if (busy) next[uid] = true
+    else delete next[uid]
+    return next
+  })
+}
+
+function setCardFeedback(uid: string, feedback: CardFeedback | null): void {
+  update(cardFeedbackAtom, (prev) => {
+    const next = { ...prev }
+    if (feedback) next[uid] = feedback
+    else delete next[uid]
+    return next
+  })
+}
+
+function toggleCardExpanded(uid: string): void {
+  update(expandedUidsAtom, (prev) => {
+    const next = { ...prev }
+    if (next[uid]) delete next[uid]
+    else next[uid] = true
+    return next
+  })
+}
+
 async function answerNeedsYou(item: KanbanItem, answer: string, prompt?: string): Promise<void> {
   const trimmed = answer.trim()
-  if (!trimmed || read(busyUidAtom) === item.uid) return
-  set(busyUidAtom, item.uid)
+  if (!trimmed) {
+    setCardFeedback(item.uid, {
+      tone: 'warning',
+      text: 'Type a custom reply first or click an option above.'
+    })
+    return
+  }
+  if (read(busyUidsAtom)[item.uid]) return
+  setItemBusy(item.uid, true)
+  setCardFeedback(item.uid, {
+    tone: 'accent',
+    text: `Sending "${trimmed}" to ${item.botName}…`
+  })
   try {
     const res = await plugin.request('fleet.answerNeedsYou', {
       number: item.number,
@@ -110,13 +163,16 @@ async function answerNeedsYou(item: KanbanItem, answer: string, prompt?: string)
     })
     if (res.board) set(boardAtom, res.board)
     if (!res.ok) {
-      set(noticeAtom, {
-        tone: res.requiresChat ? 'warning' : 'danger',
-        text: res.message,
-        openChat: res.requiresChat
-          ? { botName: res.botName ?? item.botName, chatId: res.chatId ?? item.chatId }
-          : undefined
-      })
+      const openChatTarget = res.requiresChat
+        ? {
+            botName: res.botName ?? item.botName,
+            botId: item.botId,
+            chatId: res.chatId ?? item.chatId
+          }
+        : undefined
+      const tone = res.requiresChat ? 'warning' : 'danger'
+      setCardFeedback(item.uid, { tone, text: res.message, openChat: openChatTarget })
+      set(noticeAtom, { tone, text: res.message, openChat: openChatTarget })
       return
     }
     update(replyDraftsAtom, (prev) => {
@@ -124,20 +180,24 @@ async function answerNeedsYou(item: KanbanItem, answer: string, prompt?: string)
       delete next[item.uid]
       return next
     })
+    setCardFeedback(item.uid, { tone: 'success', text: res.message })
     set(noticeAtom, { tone: 'success', text: res.message })
   } catch (err) {
-    set(noticeAtom, {
-      tone: 'danger',
-      text: err instanceof Error ? err.message : 'Failed to send reply'
-    })
+    const msg = err instanceof Error ? err.message : 'Failed to send reply'
+    setCardFeedback(item.uid, { tone: 'danger', text: msg })
+    set(noticeAtom, { tone: 'danger', text: msg })
   } finally {
-    set(busyUidAtom, null)
+    setItemBusy(item.uid, false)
   }
 }
 
 async function runPlannedItem(item: KanbanItem): Promise<void> {
-  if (read(busyUidAtom) === item.uid) return
-  set(busyUidAtom, item.uid)
+  if (read(busyUidsAtom)[item.uid]) return
+  setItemBusy(item.uid, true)
+  setCardFeedback(item.uid, {
+    tone: 'accent',
+    text: `Starting #${item.number} with ${item.botName}…`
+  })
   try {
     const res = await plugin.request('fleet.runPlannedItem', {
       number: item.number,
@@ -149,40 +209,99 @@ async function runPlannedItem(item: KanbanItem): Promise<void> {
     })
     if (res.board) set(boardAtom, res.board)
     if (!res.ok) {
-      set(noticeAtom, {
-        tone: res.requiresChat ? 'warning' : 'danger',
-        text: res.message,
-        openChat: res.requiresChat
-          ? { botName: res.botName ?? item.botName, chatId: res.chatId ?? item.chatId }
-          : undefined
-      })
+      const openChatTarget = res.requiresChat
+        ? {
+            botName: res.botName ?? item.botName,
+            botId: item.botId,
+            chatId: res.chatId ?? item.chatId
+          }
+        : undefined
+      const tone = res.requiresChat ? 'warning' : 'danger'
+      setCardFeedback(item.uid, { tone, text: res.message, openChat: openChatTarget })
+      set(noticeAtom, { tone, text: res.message, openChat: openChatTarget })
       return
     }
+    setCardFeedback(item.uid, { tone: 'success', text: res.message })
     set(noticeAtom, { tone: 'success', text: res.message })
   } catch (err) {
-    set(noticeAtom, {
-      tone: 'danger',
-      text: err instanceof Error ? err.message : 'Failed to wake bot'
-    })
+    const msg = err instanceof Error ? err.message : 'Failed to wake bot'
+    setCardFeedback(item.uid, { tone: 'danger', text: msg })
+    set(noticeAtom, { tone: 'danger', text: msg })
   } finally {
-    set(busyUidAtom, null)
+    setItemBusy(item.uid, false)
   }
 }
 
-async function openChat(target: { botName: string; chatId?: string | null }): Promise<void> {
+async function wakeWaitingItem(item: KanbanItem): Promise<void> {
+  if (read(busyUidsAtom)[item.uid]) return
+  setItemBusy(item.uid, true)
+  setCardFeedback(item.uid, {
+    tone: 'accent',
+    text: `Waking ${item.botName} on #${item.number}…`
+  })
+  try {
+    const res = await plugin.request('fleet.moveItem', {
+      number: item.number,
+      uid: item.uid,
+      botName: item.botName,
+      expectedVersion: item.version,
+      toStatus: 'in-progress',
+      wake: true
+    })
+    if (res.board) set(boardAtom, res.board)
+    if (!res.ok) {
+      const openChatTarget = res.requiresChat
+        ? {
+            botName: res.botName ?? item.botName,
+            botId: item.botId,
+            chatId: res.chatId ?? item.chatId
+          }
+        : undefined
+      const tone = res.requiresChat ? 'warning' : 'danger'
+      setCardFeedback(item.uid, { tone, text: res.message, openChat: openChatTarget })
+      set(noticeAtom, { tone, text: res.message, openChat: openChatTarget })
+      return
+    }
+    setCardFeedback(item.uid, { tone: 'success', text: res.message })
+    set(noticeAtom, { tone: 'success', text: res.message })
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to wake waiting item'
+    setCardFeedback(item.uid, { tone: 'danger', text: msg })
+    set(noticeAtom, { tone: 'danger', text: msg })
+  } finally {
+    setItemBusy(item.uid, false)
+  }
+}
+
+async function openChat(
+  target: { botName: string; botId?: string | null; chatId?: string | null },
+  sourceUid?: string
+): Promise<void> {
+  if (sourceUid) {
+    setCardFeedback(sourceUid, {
+      tone: 'accent',
+      text: `Opening ${target.botName} Chat…`
+    })
+  }
   try {
     const res = await plugin.request('fleet.openBotChat', {
       botName: target.botName,
+      botId: target.botId ?? null,
       chatId: target.chatId ?? null
     })
-    if (!res.opened && res.error) {
-      set(noticeAtom, { tone: 'danger', text: res.error })
+    if (!res.opened) {
+      const msg = res.error ?? `Could not open chat for ${target.botName}`
+      if (sourceUid) setCardFeedback(sourceUid, { tone: 'danger', text: msg })
+      set(noticeAtom, { tone: 'danger', text: msg })
+      return
     }
+    const okMsg = `Opened ${target.botName} Chat.`
+    if (sourceUid) setCardFeedback(sourceUid, { tone: 'success', text: okMsg })
+    set(noticeAtom, { tone: 'success', text: okMsg })
   } catch (err) {
-    set(noticeAtom, {
-      tone: 'danger',
-      text: err instanceof Error ? err.message : 'Could not open bot chat'
-    })
+    const msg = err instanceof Error ? err.message : 'Could not open bot chat'
+    if (sourceUid) setCardFeedback(sourceUid, { tone: 'danger', text: msg })
+    set(noticeAtom, { tone: 'danger', text: msg })
   }
 }
 
@@ -237,8 +356,139 @@ export function setup(ctx: PanelContext): void {
   void refreshBoard(false)
 }
 
-function renderNeedsYouCard(item: KanbanItem, busyUid: string | null, draft: string) {
-  const isBusy = busyUid === item.uid
+function renderCardFeedbackBanner(uid: string, feedback: CardFeedback | undefined) {
+  if (!feedback) return null
+  return (
+    <Box
+      direction="column"
+      gap="xs"
+      padding="xs"
+      border={feedback.tone}
+      radius="sm"
+      background="muted"
+      width="100%"
+      minWidth={0}
+    >
+      <Text size="xs" tone={feedback.tone} weight="medium">
+        {feedback.text}
+      </Text>
+      <Row justify="end" gap="xs" wrap>
+        {feedback.openChat ? (
+          <Button
+            size="xs"
+            variant="outline"
+            icon="open-external"
+            onPress={() => openChat(feedback.openChat!, uid)}
+          >
+            Open Chat
+          </Button>
+        ) : null}
+        <Button size="xs" variant="ghost" onPress={() => setCardFeedback(uid, null)}>
+          Dismiss
+        </Button>
+      </Row>
+    </Box>
+  )
+}
+
+function renderCardDetails(item: KanbanItem) {
+  const externalLinks = item.links.filter(
+    (l) => typeof l.url === 'string' && /^https?:\/\//i.test(l.url)
+  )
+  const hasAnyDetail =
+    Boolean(item.doneMeans) ||
+    Boolean(item.description) ||
+    Boolean(item.question?.context) ||
+    Boolean(item.closeNote) ||
+    item.subtasks.length > 0 ||
+    externalLinks.length > 0
+
+  return (
+    <Box
+      direction="column"
+      gap="xs"
+      padding="xs"
+      border
+      radius="sm"
+      background="muted"
+      width="100%"
+      minWidth={0}
+    >
+      <Text size="xs" muted>
+        {`${item.botName} (${item.botAgent}) · v${item.version}`}
+      </Text>
+      {item.question?.context ? (
+        <Stack gap="none">
+          <Text size="xs" weight="semibold">
+            Context
+          </Text>
+          <Text size="xs">{item.question.context}</Text>
+        </Stack>
+      ) : null}
+      {item.doneMeans ? (
+        <Stack gap="none">
+          <Text size="xs" weight="semibold">
+            Done means
+          </Text>
+          <Text size="xs">{item.doneMeans}</Text>
+        </Stack>
+      ) : null}
+      {item.description ? (
+        <Stack gap="none">
+          <Text size="xs" weight="semibold">
+            Description
+          </Text>
+          <Text size="xs">{item.description}</Text>
+        </Stack>
+      ) : null}
+      {item.closeNote ? (
+        <Stack gap="none">
+          <Text size="xs" weight="semibold">
+            Close note
+          </Text>
+          <Text size="xs">{item.closeNote}</Text>
+        </Stack>
+      ) : null}
+      {item.subtasks.length > 0 ? (
+        <Stack gap="none">
+          <Text size="xs" weight="semibold">
+            Subtasks
+          </Text>
+          {item.subtasks.map((st) => (
+            <Text key={st.id} size="xs" muted={st.done}>
+              {`${st.done ? '✓' : '○'} ${st.text}`}
+            </Text>
+          ))}
+        </Stack>
+      ) : null}
+      {externalLinks.length > 0 ? (
+        <Stack gap="none">
+          <Text size="xs" weight="semibold">
+            Links
+          </Text>
+          {externalLinks.map((l) => (
+            <Link key={`${l.kind}-${l.ref}`} href={l.url ?? undefined}>
+              {l.title || l.ref}
+            </Link>
+          ))}
+        </Stack>
+      ) : null}
+      {!hasAnyDetail ? (
+        <Text size="xs" muted>
+          No extra details recorded — open bot chat for full thread.
+        </Text>
+      ) : null}
+    </Box>
+  )
+}
+
+function renderNeedsYouCard(
+  item: KanbanItem,
+  isBusy: boolean,
+  isExpanded: boolean,
+  feedback: CardFeedback | undefined,
+  draft: string
+) {
   const primaryDecision = item.question?.decisions[0]
   const extraDecisions = Math.max(0, (item.question?.decisions.length ?? 0) - 1)
   return (
@@ -261,9 +511,7 @@ function renderNeedsYouCard(item: KanbanItem, busyUid: string | null, draft: str
         <RelativeTime at={item.lastActivityAt} muted />
       </Row>
 
-      <Text weight="semibold" size="sm">
-        {item.title}
-      </Text>
+      <Link onPress={() => toggleCardExpanded(item.uid)}>{item.title}</Link>
 
       {item.pendingAction ? (
         <Text size="xs" tone="accent" weight="medium">
@@ -302,9 +550,13 @@ function renderNeedsYouCard(item: KanbanItem, busyUid: string | null, draft: str
                   width="100%"
                   minWidth={0}
                 >
-                  <Text size="xs" weight={opt.recommended ? 'semibold' : 'medium'}>
+                  <Link
+                    onPress={() => {
+                      if (!isBusy) void answerNeedsYou(item, opt.label, primaryDecision.prompt)
+                    }}
+                  >
                     {opt.label}
-                  </Text>
+                  </Link>
                   {opt.detail ? (
                     <Text size="xs" muted>
                       {opt.detail}
@@ -372,8 +624,24 @@ function renderNeedsYouCard(item: KanbanItem, busyUid: string | null, draft: str
         </Button>
       </Row>
 
-      <Row justify="end" wrap>
-        <Button size="xs" variant="ghost" icon="open-external" onPress={() => openChat(item)}>
+      {renderCardFeedbackBanner(item.uid, feedback)}
+      {isExpanded ? renderCardDetails(item) : null}
+
+      <Row justify="between" align="center" gap="xs" wrap>
+        <Button
+          size="xs"
+          variant="ghost"
+          icon={isExpanded ? 'collapse' : 'expand'}
+          onPress={() => toggleCardExpanded(item.uid)}
+        >
+          {isExpanded ? 'Hide' : 'Details'}
+        </Button>
+        <Button
+          size="xs"
+          variant="ghost"
+          icon="open-external"
+          onPress={() => openChat(item, item.uid)}
+        >
           Open Chat
         </Button>
       </Row>
@@ -381,8 +649,12 @@ function renderNeedsYouCard(item: KanbanItem, busyUid: string | null, draft: str
   )
 }
 
-function renderCompactItemCard(item: KanbanItem, busyUid: string | null) {
-  const isBusy = busyUid === item.uid
+function renderCompactItemCard(
+  item: KanbanItem,
+  isBusy: boolean,
+  isExpanded: boolean,
+  feedback: CardFeedback | undefined
+) {
   const { done, total } = item.subtaskProgress
   const pct = total > 0 ? Math.round((done / total) * 100) : 0
   return (
@@ -391,7 +663,7 @@ function renderCompactItemCard(item: KanbanItem, busyUid: string | null) {
       direction="column"
       gap="xs"
       padding="sm"
-      border
+      border={isExpanded ? 'accent' : true}
       radius="md"
       background="card"
       width="100%"
@@ -405,9 +677,7 @@ function renderCompactItemCard(item: KanbanItem, busyUid: string | null) {
         <RelativeTime at={item.lastActivityAt} muted />
       </Row>
 
-      <Text weight="medium" size="sm">
-        {item.title}
-      </Text>
+      <Link onPress={() => toggleCardExpanded(item.uid)}>{item.title}</Link>
 
       {item.activeWorkers.length > 0 ? (
         <Row gap="xs" wrap>
@@ -445,10 +715,28 @@ function renderCompactItemCard(item: KanbanItem, busyUid: string | null) {
         </Stack>
       ) : null}
 
+      {renderCardFeedbackBanner(item.uid, feedback)}
+      {isExpanded ? renderCardDetails(item) : null}
+
       <Row justify="between" align="center" gap="xs" wrap>
-        <Button size="xs" variant="ghost" icon="open-external" onPress={() => openChat(item)}>
-          Chat
-        </Button>
+        <Row gap="xs" align="center" wrap>
+          <Button
+            size="xs"
+            variant="ghost"
+            icon={isExpanded ? 'collapse' : 'expand'}
+            onPress={() => toggleCardExpanded(item.uid)}
+          >
+            {isExpanded ? 'Hide' : 'Details'}
+          </Button>
+          <Button
+            size="xs"
+            variant="ghost"
+            icon="open-external"
+            onPress={() => openChat(item, item.uid)}
+          >
+            Chat
+          </Button>
+        </Row>
         {item.status === 'planned' ? (
           <Button
             size="xs"
@@ -459,6 +747,17 @@ function renderCompactItemCard(item: KanbanItem, busyUid: string | null) {
             onPress={() => runPlannedItem(item)}
           >
             Run
+          </Button>
+        ) : item.status === 'waiting' ? (
+          <Button
+            size="xs"
+            variant="outline"
+            tone="accent"
+            icon="play"
+            disabled={isBusy}
+            onPress={() => wakeWaitingItem(item)}
+          >
+            Wake
           </Button>
         ) : null}
       </Row>
@@ -471,7 +770,9 @@ export default function FleetKanbanPanel() {
   const loading = read(loadingAtom)
   const error = read(errorAtom)
   const notice = read(noticeAtom)
-  const busyUid = read(busyUidAtom)
+  const busyUids = read(busyUidsAtom)
+  const expandedUids = read(expandedUidsAtom)
+  const cardFeedback = read(cardFeedbackAtom)
   const selectedBot = read(selectedBotAtom)
   const activeTab = read(activeTabAtom)
   const search = read(searchAtom)
@@ -630,7 +931,13 @@ export default function FleetKanbanPanel() {
             <Badge tone="warning">{needsYouItems.length}</Badge>
           </Row>
           {needsYouItems.map((item) =>
-            renderNeedsYouCard(item, busyUid, replyDrafts[item.uid] ?? '')
+            renderNeedsYouCard(
+              item,
+              Boolean(busyUids[item.uid]),
+              Boolean(expandedUids[item.uid]),
+              cardFeedback[item.uid],
+              replyDrafts[item.uid] ?? ''
+            )
           )}
           <Separator />
         </Stack>
@@ -645,7 +952,14 @@ export default function FleetKanbanPanel() {
           <Tab value="in_progress" label={`Active (${inProgressItems.length})`} icon="activity">
             <Stack gap="xs">
               {inProgressItems.length > 0 ? (
-                inProgressItems.map((item) => renderCompactItemCard(item, busyUid))
+                inProgressItems.map((item) =>
+                  renderCompactItemCard(
+                    item,
+                    Boolean(busyUids[item.uid]),
+                    Boolean(expandedUids[item.uid]),
+                    cardFeedback[item.uid]
+                  )
+                )
               ) : (
                 <EmptyState
                   title="No active items"
@@ -659,7 +973,14 @@ export default function FleetKanbanPanel() {
           <Tab value="waiting" label={`Waiting (${waitingItems.length})`} icon="pause">
             <Stack gap="xs">
               {waitingItems.length > 0 ? (
-                waitingItems.map((item) => renderCompactItemCard(item, busyUid))
+                waitingItems.map((item) =>
+                  renderCompactItemCard(
+                    item,
+                    Boolean(busyUids[item.uid]),
+                    Boolean(expandedUids[item.uid]),
+                    cardFeedback[item.uid]
+                  )
+                )
               ) : (
                 <EmptyState
                   title="Nothing waiting"
@@ -694,7 +1015,14 @@ export default function FleetKanbanPanel() {
                 </Box>
               ))}
               {plannedItems.length > 0 ? (
-                plannedItems.map((item) => renderCompactItemCard(item, busyUid))
+                plannedItems.map((item) =>
+                  renderCompactItemCard(
+                    item,
+                    Boolean(busyUids[item.uid]),
+                    Boolean(expandedUids[item.uid]),
+                    cardFeedback[item.uid]
+                  )
+                )
               ) : pendingPlanned.length === 0 ? (
                 <EmptyState
                   title="No planned items"
